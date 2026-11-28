@@ -1,5 +1,5 @@
 # tower — developer task runner.
-# Mirrors the quality gate in docs/development.md (run in the same order as CI).
+# Mirrors the quality gate in .github/workflows/ci.yml.
 #
 # Since the extension-system migration (spec 20) the engine is a single static
 # binary with out-of-process *native* sidecar extensions (extensions/*). There is
@@ -56,7 +56,7 @@ run: ## Run the MCP server over stdio (cargo run)
 	cargo run -p $(PKG)
 
 ## ---------------------------------------------------------------------------
-## Quality gate (same order as CI — see docs/development.md)
+## Quality gate (same order as CI)
 ## ---------------------------------------------------------------------------
 .PHONY: fmt
 fmt: ## Format the workspace

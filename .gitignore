@@ -20,12 +20,6 @@
 # `make dist` build output (release tarballs + checksums).
 /dist/
 
-# Documentation site dependencies and Hugo build artifacts.
-/site/node_modules/
-/site/public/
-/site/resources/_gen/
-/site/.hugo_build.lock
-
 # Added by awf project-onboard
 /target/
 debug/

@@ -2830,17 +2830,6 @@ mod tests {
         lower
     }
 
-    fn dependency_contract_example() -> &'static str {
-        let guide = include_str!("../../../../../docs/user-guide/configuration.md");
-        guide
-            .split("```toml\n")
-            .find(|block| block.starts_with("[dependencies]\n"))
-            .expect("documented dependency TOML example")
-            .split_once("\n```")
-            .expect("dependency TOML closing fence")
-            .0
-    }
-
     fn dependency_root_ids(config: &TowerConfig) -> Vec<DependencyRootId> {
         config
             .dependencies
@@ -2851,15 +2840,27 @@ mod tests {
     }
 
     #[test]
-    fn dependency_configuration_parses_documented_example_and_defaults() {
+    fn dependency_configuration_parses_explicit_settings_and_defaults() {
         let fixture = tempdir().unwrap();
         let workspace = fixture.path().join("workspace");
         let sibling = fixture.path().join("library-src");
         fs::create_dir_all(&workspace).unwrap();
         fs::create_dir_all(&sibling).unwrap();
-        write_config(&workspace, dependency_contract_example());
+        write_config(
+            &workspace,
+            r#"[dependencies]
+ignore = ["target/", "*.generated.rs"]
+max_files = 10000
+max_file_bytes = 1048576
+max_total_bytes = 67108864
 
-        let config = load(&workspace).expect("documented dependency configuration must load");
+[[dependencies.roots]]
+id = "library"
+path = "../library-src"
+"#,
+        );
+
+        let config = load(&workspace).expect("explicit dependency configuration must load");
 
         assert_eq!(
             config.dependencies.roots,

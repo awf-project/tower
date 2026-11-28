@@ -66,7 +66,7 @@ make install
 make install-extensions GLOBAL=1
 ```
 
-`make install` updates only the server. See [extension installation](docs/getting-started.md#install-extensions)
+`make install` updates only the server. See [extension installation](https://docs.awf-project.ai/tower/getting-started/installation/#install-extensions)
 for destination overrides and reloading running daemons.
 
 ### Initialize a Workspace
@@ -88,12 +88,12 @@ The generated configuration uses the canonical `[extensions]` and
 `[formatter.tools.<id>]` sections. **BREAKING:** an existing `[plugins]` section now
 prevents startup and requires manual migration. `tower init` never overwrites an
 existing configuration or ignore file; see
-[Configuration](docs/user-guide/configuration.md) for the schema and migration steps.
+[Configuration](https://docs.awf-project.ai/tower/user-guide/workspace-configuration/) for the schema and migration steps.
 
 Tower does not impose a finite duration limit on operations by default. Configure an explicit
 positive timeout when a bounded operation is required; shutdown, cancellation, crash detection,
 and child-process cleanup safeguards remain bounded independently. See
-[operation timeout migration](docs/user-guide/configuration.md#operation-timeout-migration) if
+[operation timeout migration](https://docs.awf-project.ai/tower/user-guide/workspace-configuration/#operation-timeout-migration) if
 you relied on a previous implicit limit.
 
 Secrets and generated output should be excluded in `.towerignore` before exposing a workspace to an
@@ -127,8 +127,8 @@ clients remain.
 On a cold start, MCP initialization can complete while workspace preparation and extension catch-up
 continue. Use `tower status` to inspect workspace, AST, and LSP readiness. Workspace-dependent
 calls wait up to the configured preparation deadline; see
-[configuration](docs/user-guide/configuration.md) and
-[MCP readiness errors](docs/mcp-tools.md#daemon-startup-and-readiness).
+[configuration](https://docs.awf-project.ai/tower/user-guide/workspace-configuration/) and
+[MCP readiness errors](https://docs.awf-project.ai/tower/reference/mcp-tool-reference/#daemon-startup-and-readiness).
 
 Useful local checks:
 
@@ -171,7 +171,7 @@ visibility policy explicit and project-local.
 **Dependency search is opt-in per query.** Configure source roots in `.tower/config.toml`, then pass
 `scope: {"workspace": true, "dependencies": true}` to `tower_find_file` or `tower_search_text`.
 Omitting `scope` keeps the existing workspace-only response. Dependency results carry read-only
-locators. See [searching dependency sources](docs/user-guide/dependency-search.md).
+locators. See [searching dependency sources](https://docs.awf-project.ai/tower/user-guide/search-configured-dependency-roots/).
 
 **Edits are CAS-aware.** Mutating tools can use an `expected_version` token returned by
 `tower_read_file` to reject writes when a file changed since it was read.
@@ -183,12 +183,12 @@ host, and exposed as namespaced MCP tools such as `tower_ast_get_outline` or
 **Semantic retrieval is opt-in.** Set `[semantic_context] enabled = true` in
 `.tower/config.toml` and provide a compatible embedding service. Tower defaults to a local
 OpenAI-compatible Ollama endpoint when enabled; it does not start or install the service.
-See [semantic retrieval](docs/user-guide/semantic-retrieval.md) for setup and examples.
+See [semantic retrieval](https://docs.awf-project.ai/tower/user-guide/retrieve-semantic-code-context/) for setup and examples.
 
 **Agent memory is explicit.** The first-party `agent_memory` sidecar stores structured project
 knowledge when a client calls `tower_memory_remember`; it does not capture transcripts automatically.
 Search returns compact hits, and `tower_memory_get` retrieves full records by ID. See
-[project agent memory](docs/user-guide/agent-memory.md) for setup, privacy, and recovery behavior.
+[project agent memory](https://docs.awf-project.ai/tower/user-guide/project-agent-memory/) for setup, privacy, and recovery behavior.
 
 ## Tool Surface
 
@@ -208,31 +208,13 @@ extension tools appear when their sidecars are installed and enabled.
 | Command execution  | `tower_run_command` (opt-in; configured allowlist only)                                                                                                                    |
 | Cross-project      | `tower_list_projects`, `tower_query_project`                                                                                                                               |
 
-See [docs/mcp-tools.md](docs/mcp-tools.md) for the full wire protocol, tool schemas, responses, and
+See [the MCP tool reference](https://docs.awf-project.ai/tower/reference/mcp-tool-reference/) for the full wire protocol, tool schemas, responses, and
 stable error codes.
 
 ## Documentation
 
-| Page                                                                                                                             | Contents                                                                                 |
-| -------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| [docs/getting-started.md](docs/getting-started.md)                                                                               | Build, first MCP session, quality gate, and copy-paste examples.                         |
-| [docs/towerignore.md](docs/towerignore.md)                                                                                       | `.towerignore` behavior, defaults, migration notes, and watcher limits.                  |
-| [docs/user-guide/configuration.md](docs/user-guide/configuration.md)                                                             | Canonical configuration, operation timeouts, formatter tools, and migration.             |
-| [docs/architecture.md](docs/architecture.md)                                                                                     | Hexagonal boundary, staged daemon startup, readiness gates, and invariants.              |
-| [docs/extensions.md](docs/extensions.md)                                                                                         | Native sidecar extension protocol, manifests, capabilities, and supervision.             |
-| [docs/mcp-tools.md](docs/mcp-tools.md)                                                                                           | Complete MCP tool reference and JSON-RPC details.                                        |
-| [docs/user-guide/semantic-edits.md](docs/user-guide/semantic-edits.md)                                                           | Semantic rename, reference-aware safe delete, and AST edit workflows.                    |
-| [docs/user-guide/semantic-retrieval.md](docs/user-guide/semantic-retrieval.md)                                                   | Configure embeddings, search code by meaning, find related files, and pack task context. |
-| [docs/user-guide/agent-memory.md](docs/user-guide/agent-memory.md)                                                               | Store, retrieve, revise, and forget structured project memories.                         |
-| [docs/user-guide/path-rename.md](docs/user-guide/path-rename.md)                                                                 | Preview and apply file or directory moves with optional reference updates.               |
-| [docs/user-guide/type-hierarchy.md](docs/user-guide/type-hierarchy.md)                                                           | Explore supertypes and subtypes through a configured language server.                    |
-| [docs/user-guide/lint-fixes.md](docs/user-guide/lint-fixes.md)                                                                   | Previewing and applying structured linter fixes.                                         |
-| [docs/user-guide/debug-sessions.md](docs/user-guide/debug-sessions.md)                                                           | Interactive DAP sessions and rr-backed reverse-debug workflows.                          |
-| [docs/user-guide/project-queries.md](docs/user-guide/project-queries.md)                                                         | Configure trusted external projects and route read-only queries with source attribution. |
-| [docs/user-guide/dependency-search.md](docs/user-guide/dependency-search.md)                                                     | Configure bounded dependency roots and opt into origin-aware file and text searches.     |
-| [docs/user-guide/shell-commands.md](docs/user-guide/shell-commands.md)                                                           | Enable and use the host-owned, allowlisted `tower_run_command` tool.                     |
-| [docs/development.md](docs/development.md)                                                                                       | Contribution workflow, CI checks, tests, and project conventions.                        |
-| [docs/ADR/0010-stage-daemon-startup-and-capability-readiness.md](docs/ADR/0010-stage-daemon-startup-and-capability-readiness.md) | B001 startup ownership and capability-readiness decision.                                |
+The [Tower documentation](https://docs.awf-project.ai/tower/) includes the getting-started guide,
+MCP and extension references, development guides, and architecture decisions.
 
 ## Development
 
