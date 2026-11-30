@@ -250,3 +250,13 @@
 {"ts":1795699508,"op":"assert","clause":"arch_convention('conv_web_push_aliases_opt_in', 'notifier-web-push', 'keep browser aliases disabled unless a service worker migration requires them', 'feat_notifier')"}
 {"ts":1795703400,"op":"retract","clause":"arch_decision(dec_agent_memory_trusted_namespaces,'agent memory storage authorization','authorize storage HostCalls by declared capability and trusted first-party extension identity, with namespaces derived by the host from project and extension identity','prevents extensions from self-authorizing or selecting and inspecting another extension or project namespace',feature_f017_agent_memory_extension)"}
 {"ts":1795703400,"op":"assert","clause":"arch_decision(dec_agent_memory_trusted_namespaces,'agent memory storage authorization','grant storage to the active agent_memory manifest declaring agent_memory_storage under normal extension discovery precedence','the host derives a stable project and extension namespace across global, local, and explicit installations',fix_agent_memory_extension_discovery)"}
+{"ts":1796029600,"op":"retractall","clause":"arch_component(_,_,_,'chore_quality')"}
+{"ts":1796029601,"op":"retractall","clause":"arch_port(_,_,'chore_quality')"}
+{"ts":1796029601,"op":"retractall","clause":"arch_decision(_,_,_,_,'chore_quality')"}
+{"ts":1796029601,"op":"retractall","clause":"arch_convention(_,_,_,'chore_quality')"}
+{"ts":1796029601,"op":"retractall","clause":"arch_adr(_,_,'chore_quality')"}
+{"ts":1796029601,"op":"retractall","clause":"arch_feature('chore_quality',_,_)"}
+{"ts":1796029601,"op":"retractall","clause":"arch_convention('conv_quality_gate', _, _, _, _, _, _, _)"}
+{"ts":1796029601,"op":"assert","clause":"arch_convention('conv_quality_gate', 'repository quality checks', 'use make quality as the canonical pre-pull-request quality gate, running formatting, lint, tests, and dependency-policy checks', 'chore_quality')"}
+{"ts":1796029601,"op":"retractall","clause":"arch_convention('conv_behavior_change_docs', _, _, _)"}
+{"ts":1796029601,"op":"assert","clause":"arch_convention('conv_behavior_change_docs', 'contribution workflow', 'update the relevant shared AWF portal guides and link the documentation pull request when behavior changes', 'chore_quality')"}

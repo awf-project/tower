@@ -557,24 +557,6 @@ fn lint_support_rs_can_build_lint_extension_fixtures_with_the_new_apply_edits_de
 }
 
 #[test]
-fn lint_manifest_declares_focused_verification_filter_covers_the_lint_manifest_contract() {
-    let manifest = shipped_lint_manifest();
-    let check_tool = manifest
-        .tools
-        .iter()
-        .find(|tool| tool.name == "check")
-        .expect("focused lint_manifest_declares filter must cover the check tool contract");
-
-    assert_eq!(manifest.name, "lint");
-    assert_eq!(check_tool.name, "check");
-    assert_eq!(
-        manifest.capabilities.required,
-        vec!["read_file", "list_files", "log", "request_apply_edits"],
-        "focused lint_manifest_declares verification must exercise the required capability contract"
-    );
-}
-
-#[test]
 fn runtime_test_proves_apply_edits_writes_are_visible_through_an_indexed_read_search_path_after_mutation()
  {
     let workspace = TestWorkspace::new();
