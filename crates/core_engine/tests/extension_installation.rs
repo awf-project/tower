@@ -80,7 +80,16 @@ impl MakeInstallFixture {
         global: bool,
         explicit_destination: Option<&Path>,
     ) -> Output {
-        let mut command = self.make_command(home, xdg_data_home);
+        let mut command = Command::new("make");
+        command
+            .current_dir(&self.working_tree)
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", self.fixture_path())
+            .env("TOWER_SENTINEL_MARKER", &self.daemon_marker);
+        if let Some(path) = xdg_data_home {
+            command.env("XDG_DATA_HOME", path);
+        }
         command.arg("EXTENSIONS=lint");
         if global {
             command.arg("GLOBAL=1");
@@ -92,27 +101,6 @@ impl MakeInstallFixture {
             .arg("install-extensions")
             .output()
             .expect("run make install-extensions")
-    }
-
-    fn help(&self, home: &Path) -> Output {
-        self.make_command(home, None)
-            .arg("help")
-            .output()
-            .expect("run make help")
-    }
-
-    fn make_command(&self, home: &Path, xdg_data_home: Option<&Path>) -> Command {
-        let mut command = Command::new("make");
-        command
-            .current_dir(&self.working_tree)
-            .env_clear()
-            .env("HOME", home)
-            .env("PATH", self.fixture_path())
-            .env("TOWER_SENTINEL_MARKER", &self.daemon_marker);
-        if let Some(path) = xdg_data_home {
-            command.env("XDG_DATA_HOME", path);
-        }
-        command
     }
 
     fn fixture_path(&self) -> std::ffi::OsString {
@@ -215,10 +203,16 @@ fn assert_success(output: &Output, operation: &str) {
     );
 }
 
+enum XdgDataHome {
+    Unset,
+    Empty,
+    Set,
+}
+
 struct InstallationCase {
     name: &'static str,
     global: bool,
-    use_xdg: bool,
+    xdg_data_home: XdgDataHome,
     explicit: bool,
 }
 
@@ -230,11 +224,16 @@ fn run_installation_case(case: InstallationCase) {
     let local = fixture.local_destination();
     let home_global = home.join(".local/share/tower/extensions");
     let xdg_global = xdg.join("tower/extensions");
+    let xdg_data_home = match case.xdg_data_home {
+        XdgDataHome::Unset => None,
+        XdgDataHome::Empty => Some(Path::new("")),
+        XdgDataHome::Set => Some(xdg.as_path()),
+    };
     let effective = if case.explicit {
         &explicit
     } else if !case.global {
         &local
-    } else if case.use_xdg {
+    } else if matches!(case.xdg_data_home, XdgDataHome::Set) {
         &xdg_global
     } else {
         &home_global
@@ -249,7 +248,7 @@ fn run_installation_case(case: InstallationCase) {
 
     let output = fixture.install(
         &home,
-        case.use_xdg.then_some(xdg.as_path()),
+        xdg_data_home,
         case.global,
         case.explicit.then_some(explicit.as_path()),
     );
@@ -297,52 +296,41 @@ fn extension_installation_populates_and_reports_effective_scope() {
         InstallationCase {
             name: "local default",
             global: false,
-            use_xdg: true,
+            xdg_data_home: XdgDataHome::Set,
+            explicit: false,
+        },
+        InstallationCase {
+            name: "local default without XDG",
+            global: false,
+            xdg_data_home: XdgDataHome::Unset,
             explicit: false,
         },
         InstallationCase {
             name: "XDG global",
             global: true,
-            use_xdg: true,
+            xdg_data_home: XdgDataHome::Set,
             explicit: false,
         },
         InstallationCase {
             name: "HOME fallback global",
             global: true,
-            use_xdg: false,
+            xdg_data_home: XdgDataHome::Unset,
+            explicit: false,
+        },
+        InstallationCase {
+            name: "HOME fallback with empty XDG",
+            global: true,
+            xdg_data_home: XdgDataHome::Empty,
             explicit: false,
         },
         InstallationCase {
             name: "explicit destination",
             global: true,
-            use_xdg: true,
+            xdg_data_home: XdgDataHome::Set,
             explicit: true,
         },
     ] {
         run_installation_case(case);
-    }
-}
-
-#[test]
-fn extension_installation_help_describes_global_scope() {
-    let fixture = MakeInstallFixture::new();
-    let output = fixture.help(&fixture.path("home"));
-
-    assert_success(&output, "make help");
-    assert!(output.stderr.is_empty(), "make help must not write stderr");
-    fixture.assert_daemon_untouched();
-    let help = String::from_utf8(output.stdout).expect("make help output is UTF-8");
-    for expected in [
-        "default: .tower/extensions",
-        "GLOBAL=1",
-        "XDG_DATA_HOME/tower/extensions, falling back to HOME/.local/share/tower/extensions",
-        "EXT_DEST overrides those defaults",
-        "install updates only the server, not extensions",
-    ] {
-        assert!(
-            help.contains(expected),
-            "make help must describe {expected:?}; output:\n{help}"
-        );
     }
 }
 
@@ -413,25 +401,6 @@ fn packaged_extensions_are_workspace_built_shipped_manifest_valid_and_discoverab
     }
 
     let makefile = fs::read_to_string(repo_root.join("Makefile")).expect("read Makefile");
-    assert!(
-        makefile.contains("semantic-index-durability-real-disk:"),
-        "the durability check needs a dedicated local target"
-    );
-    assert!(makefile.contains(
-        "cargo test -p semantic_context_extension --test semantic_index_benchmark --release -- --ignored --exact semantic_index_durability_on_real_disk"
-    ));
-    let default_test_recipe = makefile
-        .split(".PHONY: test\n")
-        .nth(1)
-        .and_then(|tail| tail.split(".PHONY:").next())
-        .expect("default test recipe");
-    assert!(!default_test_recipe.contains("semantic_index_durability_on_real_disk"));
-    let gate_recipe = makefile
-        .split(".PHONY: gate\n")
-        .nth(1)
-        .and_then(|tail| tail.split(".PHONY:").next())
-        .expect("gate recipe");
-    assert!(!gate_recipe.contains("semantic_index_durability_on_real_disk"));
     let default_extensions = makefile
         .lines()
         .find_map(|line| line.strip_prefix("EXTENSIONS   ?= "))

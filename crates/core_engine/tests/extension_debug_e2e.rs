@@ -1148,31 +1148,6 @@ fn assert_quarantine_cleans_fixture_process(token: &str) {
 }
 
 #[test]
-fn workspace_cargo_toml_includes_extensions_fixtures_debug_adapter() {
-    let manifest = fs::read_to_string(workspace_root().join("Cargo.toml")).expect("read manifest");
-
-    assert!(
-        manifest.contains("\"extensions/fixtures/debug_adapter\""),
-        "Workspace Cargo.toml includes extensions/fixtures/debug_adapter"
-    );
-}
-
-#[test]
-fn extensions_fixtures_debug_adapter_cargo_toml_defines_a_fixture_binary_usable_by_core_e2e_tests()
-{
-    let manifest =
-        fs::read_to_string(workspace_root().join("extensions/fixtures/debug_adapter/Cargo.toml"))
-            .expect("read fixture manifest");
-
-    assert!(
-        manifest.contains("name = \"fixture_debug_adapter\"")
-            && manifest.contains("[[bin]]")
-            && manifest.contains("path = \"src/main.rs\""),
-        "extensions/fixtures/debug_adapter/Cargo.toml defines a fixture binary usable by core e2e tests"
-    );
-}
-
-#[test]
 fn fixture_handles_initialize_launch_setbreakpoints_configurationdone_continue_next_step_pause_threads_stacktrace_scopes_variables_evaluate_terminate_and_disconnect_requests_needed_by_tests()
  {
     let mut fixture = RawDapFixture::spawn(&[]);

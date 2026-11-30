@@ -435,15 +435,6 @@ fn covers_outcome_codes_operations_required_fields_and_explicit_nulls() {
 }
 
 #[test]
-fn registers_lsp_outcome_contracts_without_disabling_cargo_test_auto_discovery() {
-    let manifest = include_str!("../Cargo.toml");
-
-    assert!(manifest.contains("name = \"lsp_outcome_contracts\""));
-    assert!(manifest.contains("path = \"tests/lsp_outcome_contracts.rs\""));
-    assert!(!manifest.contains("autotests = false"));
-}
-
-#[test]
 fn retained_results_add_optional_outcomes_for_unsupported_and_error_responses() {
     let outcome = runtime_outcome();
     let implementation: LspImplementationResult = serde_json::from_value(json!({

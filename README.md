@@ -231,7 +231,7 @@ cargo deny check
 Or run the project wrapper:
 
 ```bash
-make gate
+make quality
 ```
 
 ## License

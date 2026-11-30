@@ -6,6 +6,15 @@
 # no WASM build step, no WASI SDK, and no wasm fixtures. Build workspace binaries
 # before tests so the host can locate sidecars under target/debug/.
 
+.DEFAULT_GOAL := help
+.PHONY: help
+.PHONY: build release
+.PHONY: run
+.PHONY: test semantic-index-durability-real-disk
+.PHONY: quality fmt fmt-check clippy deny
+.PHONY: dist install install-extensions
+.PHONY: clean
+
 BIN          := tower
 PKG          := core_engine
 # Distribution metadata is needed only when constructing an archive name.
@@ -30,47 +39,35 @@ EXT_DEST     ?= .tower/extensions
 endif
 EXT_PROFILE  ?= release
 
-.DEFAULT_GOAL := help
+##@ General
+help: ## Show available targets
+	@printf '%s\n' 'tower' 'Usage: make [target]'
+	@awk -F ':' ' \
+		/^##@ / { section = substr($$0, 5) } \
+		/^[[:alnum:]_-]+:.*## / { \
+			name[++count] = $$1; group[count] = section; \
+			sub(/^[^:]+:[^#]*## /, ""); description[count] = $$0; \
+			if (length(name[count]) > width) width = length(name[count]); \
+		} \
+		END { \
+			for (i = 1; i <= count; i++) { \
+				if (group[i] != group[i-1]) printf "\n%s\n", group[i]; \
+				printf "  %-*s  %s\n", width, name[i], description[i]; \
+			} \
+		}' $(MAKEFILE_LIST)
 
-## ---------------------------------------------------------------------------
-## Help
-## ---------------------------------------------------------------------------
-.PHONY: help
-help: ## Show this help
-	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) \
-	  | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
-
-## ---------------------------------------------------------------------------
-## Build & run
-## ---------------------------------------------------------------------------
-.PHONY: build
+##@ Build
 build: ## Build the workspace (debug) — host + native extensions
 	cargo build --workspace
 
-.PHONY: release
 release: ## Build the tower binary (release)
 	cargo build --release -p $(PKG)
 
-.PHONY: run
+##@ Development
 run: ## Run the MCP server over stdio (cargo run)
 	cargo run -p $(PKG)
 
-## ---------------------------------------------------------------------------
-## Quality gate (same order as CI)
-## ---------------------------------------------------------------------------
-.PHONY: fmt
-fmt: ## Format the workspace
-	cargo fmt --all
-
-.PHONY: fmt-check
-fmt-check: ## Check formatting (CI step 1)
-	cargo fmt --all --check
-
-.PHONY: clippy
-clippy: ## Lint, warnings as errors (CI step 2)
-	cargo clippy --workspace --all-targets -- -D warnings
-
-.PHONY: test
+##@ Tests
 # Parallel fixtures copy native sidecars. Prefer disk-backed scratch outside
 # the checkout so fixture workspaces don't inherit the project's .towerignore.
 ifndef TMPDIR
@@ -84,20 +81,25 @@ test: ## Run the workspace test suite (compiles native extensions first)
 
 # Manual durability evidence only. The test preflight rejects /tmp, memory-backed
 # filesystems, and missing filesystem/device provenance.
-.PHONY: semantic-index-durability-real-disk
 semantic-index-durability-real-disk: ## Run the ignored semantic-index durability check on operator-selected TMPDIR
 	cargo test -p semantic_context_extension --test semantic_index_benchmark --release -- --ignored --exact semantic_index_durability_on_real_disk --nocapture
 
-.PHONY: deny
+##@ Code quality
+quality: fmt-check clippy test deny ## Full quality gate, same sequence as CI
+
+fmt: ## Format the workspace
+	cargo fmt --all
+
+fmt-check: ## Check formatting (CI step 1)
+	cargo fmt --all --check
+
+clippy: ## Lint, warnings as errors (CI step 2)
+	cargo clippy --workspace --all-targets -- -D warnings
+
 deny: ## License & advisory policy
 	cargo deny check
 
-.PHONY: gate
-gate: fmt-check clippy test deny ## Full quality gate, same sequence as CI
-
-## ---------------------------------------------------------------------------
-## Distribution
-## ---------------------------------------------------------------------------
+##@ Distribution
 # Produces the exact assets scripts/install.sh downloads:
 #   dist/$(BIN)-$(VERSION)-$(HOST_TARGET).tar.gz  (+ .sha256)
 #
@@ -107,7 +109,6 @@ gate: fmt-check clippy test deny ## Full quality gate, same sequence as CI
 #   ./extensions/<name>/extension.toml
 #   ./extensions/<name>/<name>_extension   (manifest `command` is dir-relative)
 # scripts/install.sh lays the extensions/ tree into the global discovery scope.
-.PHONY: dist
 dist: release ## Package a release tarball (host + reference extensions) + sha256
 	cargo build --release $(addprefix -p ,$(addsuffix _extension,$(EXTENSIONS)))
 	@mkdir -p dist
@@ -126,7 +127,6 @@ dist: release ## Package a release tarball (host + reference extensions) + sha25
 	echo "dist/$$archive"; \
 	echo "dist/$$archive.sha256"
 
-.PHONY: install
 install: release ## Build release and install tower to $(INSTALL_DIR)
 	@mkdir -p "$(INSTALL_DIR)"
 	install -m 0755 target/release/$(BIN) "$(INSTALL_DIR)/$(BIN)"
@@ -136,7 +136,6 @@ install: release ## Build release and install tower to $(INSTALL_DIR)
 # <scope>/<name>/extension.toml alongside its native binary (the manifest's
 # `command` is resolved relative to the extension directory). This builds them
 # and lays out that structure. Restart tower (or reconnect the MCP server) after.
-.PHONY: install-extensions
 install-extensions: ## Build + install extensions (default: .tower/extensions; GLOBAL=1 selects XDG_DATA_HOME/tower/extensions, falling back to HOME/.local/share/tower/extensions; EXT_DEST overrides those defaults; make install updates only the server, not extensions)
 	cargo build $(if $(filter release,$(EXT_PROFILE)),--release,) \
 	  $(addprefix -p ,$(addsuffix _extension,$(EXTENSIONS)))
@@ -150,10 +149,7 @@ install-extensions: ## Build + install extensions (default: .tower/extensions; G
 	done
 	@echo "reload the relevant shared daemon and reconnect its clients to load the new extensions"
 
-## ---------------------------------------------------------------------------
-## Housekeeping
-## ---------------------------------------------------------------------------
-.PHONY: clean
+##@ Maintenance
 clean: ## Remove build + dist artifacts
 	cargo clean
 	rm -rf dist

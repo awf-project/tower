@@ -37,3 +37,10 @@ debug/
 .awf/skills/
 *.tmp
 *.bak
+
+# Track the documentation override inside the locally ignored AWF directory.
+!/.awf/
+/.awf/*
+!/.awf/workflows/
+/.awf/workflows/*
+!/.awf/workflows/project-documentation.yaml
