@@ -260,3 +260,27 @@
 {"ts":1796029601,"op":"assert","clause":"arch_convention('conv_quality_gate', 'repository quality checks', 'use make quality as the canonical pre-pull-request quality gate, running formatting, lint, tests, and dependency-policy checks', 'chore_quality')"}
 {"ts":1796029601,"op":"retractall","clause":"arch_convention('conv_behavior_change_docs', _, _, _)"}
 {"ts":1796029601,"op":"assert","clause":"arch_convention('conv_behavior_change_docs', 'contribution workflow', 'update the relevant shared AWF portal guides and link the documentation pull request when behavior changes', 'chore_quality')"}
+{"ts":1796304076,"op":"retractall","clause":"arch_component(_,_,_,'fix_watcher')"}
+{"ts":1796304076,"op":"retractall","clause":"arch_port(_,_,'fix_watcher')"}
+{"ts":1796304076,"op":"retractall","clause":"arch_decision(_,_,_,_,'fix_watcher')"}
+{"ts":1796304077,"op":"retractall","clause":"arch_convention(_,_,_,'fix_watcher')"}
+{"ts":1796304077,"op":"retractall","clause":"arch_adr(_,_,'fix_watcher')"}
+{"ts":1796304077,"op":"retractall","clause":"arch_feature('fix_watcher',_,_)"}
+{"ts":1796304077,"op":"retractall","clause":"arch_component('fs', _, _, _)"}
+{"ts":1796304077,"op":"assert","clause":"arch_component('fs', infrastructure, '', 'fix_watcher')"}
+{"ts":1796304077,"op":"retractall","clause":"arch_component('watcher', _, _, _)"}
+{"ts":1796304077,"op":"assert","clause":"arch_component('watcher', infrastructure, '', 'fix_watcher')"}
+{"ts":1796304077,"op":"retractall","clause":"arch_decision('dec_linux_watch_visibility', _, _, _, _, _)"}
+{"ts":1796304077,"op":"assert","clause":"arch_decision('dec_linux_watch_visibility', 'linux workspace watcher subscriptions', 'use non-recursive inotify subscriptions only for directories admitted by the same .towerignore walk as indexing', 'excluded subtrees must not consume kernel watch quota, while watcher visibility remains aligned with the indexed workspace', 'fix_watcher')"}
+{"ts":1796304077,"op":"retractall","clause":"arch_decision('dec_watcher_topology_catchup', _, _, _, _, _)"}
+{"ts":1796304077,"op":"assert","clause":"arch_decision('dec_watcher_topology_catchup', 'watcher topology changes', 'reconcile the workspace after directory subscriptions change', 'files may have changed while their parent was not watched, so subscription changes require an authoritative index catch-up', 'fix_watcher')"}
+{"ts":1796304077,"op":"retractall","clause":"arch_decision('dec_lsp_watch_event_delegation', _, _, _, _, _)"}
+{"ts":1796304077,"op":"assert","clause":"arch_decision('dec_lsp_watch_event_delegation', 'LSP watched files', 'satisfy dynamic LSP watched-file registrations from Tower workspace events instead of language-server filesystem watches', 'Tower already filters workspace visibility and event delivery, avoiding a duplicate native watch tree that includes ignored directories', 'fix_watcher')"}
+{"ts":1796304077,"op":"retractall","clause":"arch_decision('dec_lsp_watch_no_session_spawn', _, _, _, _)"}
+{"ts":1796304077,"op":"assert","clause":"arch_decision('dec_lsp_watch_no_session_spawn', 'LSP watched-file dispatch', 'send watched-file notifications only to existing language-server sessions', 'a manifest can interest multiple sessions and a filesystem event must not start a server solely to deliver a watch notification', 'fix_watcher')"}
+{"ts":1796304077,"op":"retractall","clause":"arch_convention('conv_watcher_reuses_visibility_walker', _, _, _)"}
+{"ts":1796304077,"op":"assert","clause":"arch_convention('conv_watcher_reuses_visibility_walker', 'watcher adapter', 'derive directory subscriptions from WorkspacePathExclusion walk_builder; do not maintain a separate ignore classifier', 'fix_watcher')"}
+{"ts":1796304078,"op":"retractall","clause":"arch_convention('conv_lsp_indexed_event_is_membership_seed', _, _, _)"}
+{"ts":1796304078,"op":"assert","clause":"arch_convention('conv_lsp_indexed_event_is_membership_seed', 'LSP event handling', 'treat FileIndexed as a membership seed and watched-file creation signal without opening documents or starting language servers', 'fix_watcher')"}
+{"ts":1796304078,"op":"retractall","clause":"arch_convention('conv_lsp_registration_updates_atomic', _, _, _)"}
+{"ts":1796304078,"op":"assert","clause":"arch_convention('conv_lsp_registration_updates_atomic', 'LSP dynamic watched-file registrations', 'compile a registration batch before mutating stored registrations so invalid patterns leave prior registrations unchanged', 'fix_watcher')"}

@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::outline::{Outline, OutlineItem};
 
+/// The host already scopes AST storage to the workspace and accepts flat keys.
+pub const SYMBOLS_KEY: &str = "symbols";
+
 // ── SymbolEntry ───────────────────────────────────────────────────────────────
 
 /// A single symbol stored in the cross-file index.
@@ -97,6 +100,15 @@ impl SymbolIndex {
         if self.by_path.remove(path).is_some() {
             self.unpersisted = self.unpersisted.saturating_add(1);
         }
+    }
+
+    /// Remove cached entries that were absent from the startup replay.
+    pub fn retain_files(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        let before = self.by_path.len();
+        self.by_path.retain(|path, _| keep(path));
+        self.unpersisted = self
+            .unpersisted
+            .saturating_add((before - self.by_path.len()) as u64);
     }
 
     /// Search for symbols with `name` and optional `kind` filter.

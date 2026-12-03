@@ -713,6 +713,7 @@ fn ast_manifest(bin: &str) -> ExtensionManifest {
             subscribe: vec![
                 "event/fileIndexed".to_owned(),
                 "event/fileChanged".to_owned(),
+                "event/fileDeleted".to_owned(),
             ],
         },
         capabilities: CapabilitiesSection {
@@ -1415,28 +1416,27 @@ fn ac1_ast_extension_declares_five_tools() {
     adapter.shutdown();
 }
 
-/// AC1: ast subscribes to both event/fileIndexed and event/fileChanged.
 #[test]
-fn ac1_ast_extension_subscribes_to_both_events() {
-    let bin = ast_extension_bin();
-    let manifest = ast_manifest(&bin);
-    let deps = make_deps(InMemoryFs::new());
-
-    let mut adapter =
-        SidecarHostAdapter::spawn(manifest, deps, TEST_TIMEOUT, None).expect("ast must spawn");
-
-    let m = adapter.manifest();
-    assert!(
-        m.events.subscribe.contains(&"event/fileIndexed".to_owned()),
-        "must subscribe to event/fileIndexed, got: {:?}",
-        m.events.subscribe
-    );
-    assert!(
-        m.events.subscribe.contains(&"event/fileChanged".to_owned()),
-        "must subscribe to event/fileChanged, got: {:?}",
-        m.events.subscribe
-    );
-    adapter.shutdown();
+fn ast_declares_workspace_file_lifecycle_in_manifest_and_handshake() {
+    let source =
+        fs::read_to_string(workspace_root().join("extensions/ast/extension.toml")).unwrap();
+    let manifest: ExtensionManifest = toml::from_str(&source).unwrap();
+    let init = RawAstChild::spawn().initialize();
+    let expected = [
+        "event/fileIndexed",
+        "event/fileChanged",
+        "event/fileDeleted",
+    ];
+    for event in expected {
+        assert!(manifest.events.subscribe.iter().any(|name| name == event));
+        assert!(
+            init["result"]["data"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name == event)
+        );
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1567,6 +1567,119 @@ fn ac2_file_indexed_event_updates_index() {
         "search_symbols must find make_counter after fileIndexed, got: {result_str}"
     );
     adapter.shutdown();
+}
+
+fn counter_symbol_paths(adapter: &mut dyn ExtensionInstance) -> Vec<String> {
+    let result = adapter
+        .call_tool(
+            "search_symbols",
+            serde_json::json!({"name":"make_counter"}),
+            &core_engine::domain::NeverCancelled,
+        )
+        .unwrap();
+    result["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|symbol| symbol["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn ast_deletion_evicts_the_old_path_and_allows_identical_content_to_return() {
+    let old = "src/old/counter.rs";
+    let new = "src/new/counter.rs";
+    let mut fs = InMemoryFs::new();
+    for path in [old, new] {
+        fs.write(RelativePath::new(path), RUST_SOURCE.to_vec())
+            .unwrap();
+    }
+    let mut ast = SidecarHostAdapter::spawn(
+        ast_manifest(&ast_extension_bin()),
+        make_deps(fs),
+        TEST_TIMEOUT,
+        None,
+    )
+    .unwrap();
+    ast.deliver_event(Event::FileIndexed {
+        file_id: 1,
+        path: old.into(),
+    })
+    .unwrap();
+    ast.deliver_event(Event::FileChanged {
+        file_id: 2,
+        path: new.into(),
+    })
+    .unwrap();
+    // The old path already exists again on disk when the two queued deletions arrive.
+    for _ in 0..2 {
+        ast.deliver_event(Event::FileDeleted { path: old.into() })
+            .unwrap();
+    }
+    assert_eq!(counter_symbol_paths(&mut *ast), [new]);
+    ast.deliver_event(Event::FileChanged {
+        file_id: 3,
+        path: old.into(),
+    })
+    .unwrap();
+    assert_eq!(counter_symbol_paths(&mut *ast), [new, old]);
+    ast.shutdown();
+}
+
+#[test]
+fn ast_startup_replay_prunes_and_persists_obsolete_cached_paths() {
+    let old = "old/counter.rs";
+    let new = "new/counter.rs";
+    let mut fs = InMemoryFs::new();
+    for path in [old, new] {
+        fs.write(RelativePath::new(path), RUST_SOURCE.to_vec())
+            .unwrap();
+    }
+    let deps = make_deps(fs);
+    let spawn = || {
+        SidecarHostAdapter::spawn(
+            ast_manifest(&ast_extension_bin()),
+            deps.clone(),
+            TEST_TIMEOUT,
+            None,
+        )
+        .unwrap()
+    };
+    let finish_replay = |ast: &mut dyn ExtensionInstance| {
+        let fence = ast
+            .call_tool(
+                "_tower_catch_up_fence",
+                serde_json::json!({"epoch":1, "delivered_events":1}),
+                &core_engine::domain::NeverCancelled,
+            )
+            .unwrap();
+        assert_eq!(fence["ready"], true);
+    };
+    let mut first = spawn();
+    first
+        .deliver_event(Event::FileIndexed {
+            file_id: 1,
+            path: old.into(),
+        })
+        .unwrap();
+    finish_replay(&mut *first);
+    first.shutdown();
+
+    let mut second = spawn();
+    assert_eq!(counter_symbol_paths(&mut *second), [old]);
+    second
+        .deliver_event(Event::FileIndexed {
+            file_id: 2,
+            path: new.into(),
+        })
+        .unwrap();
+    finish_replay(&mut *second);
+    assert_eq!(counter_symbol_paths(&mut *second), [new]);
+    second.shutdown();
+
+    let mut third = spawn();
+    assert_eq!(counter_symbol_paths(&mut *third), [new]);
+    third.shutdown();
 }
 
 #[test]

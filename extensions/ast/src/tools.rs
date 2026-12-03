@@ -240,7 +240,13 @@ where
 
     // Persist the fresh index.
     let persist_bytes = fresh_index.persist();
-    let _ = protocol::host_call_index_put(out, lines, next_id, "ast/symbols", persist_bytes);
+    let _ = protocol::host_call_index_put(
+        out,
+        lines,
+        next_id,
+        crate::index::SYMBOLS_KEY,
+        persist_bytes,
+    );
 
     // Replace in-process state atomically.
     *index.lock().unwrap() = fresh_index;
@@ -737,6 +743,15 @@ where
 
 // ── Event reindex (called from deliverEvent) ──────────────────────────────────
 
+pub fn remove_indexed_path(
+    path: &str,
+    index: &Mutex<SymbolIndex>,
+    content_hashes: &Mutex<HashMap<String, u64>>,
+) {
+    index.lock().unwrap().remove_file(path);
+    content_hashes.lock().unwrap().remove(path);
+}
+
 /// Re-index a single `path` after a `fileIndexed` or `fileChanged` event.
 ///
 /// Uses content-hash dedup: if the content is identical to the last indexed
@@ -759,10 +774,7 @@ where
     // No grammar parses it, so its content could never be indexed: drop any
     // stale entry, as an unsupported parse would, without reading it.
     if !is_supported(path) {
-        if index.lock().unwrap().by_path.contains_key(path) {
-            index.lock().unwrap().remove_file(path);
-            content_hashes.lock().unwrap().remove(path);
-        }
+        remove_indexed_path(path, index, content_hashes);
         return Ok(());
     }
     match protocol::host_call_read_file(out, lines, next_id, path) {
@@ -788,27 +800,13 @@ where
                 }
                 OutlineResult::Unsupported { .. } => {
                     // Unsupported language: remove stale entry if present.
-                    let was_indexed = {
-                        let idx = index.lock().unwrap();
-                        idx.by_path.contains_key(path)
-                    };
-                    if was_indexed {
-                        index.lock().unwrap().remove_file(path);
-                        content_hashes.lock().unwrap().remove(path);
-                    }
+                    remove_indexed_path(path, index, content_hashes);
                 }
             }
         }
         Err(_) => {
             // File not found / read error → treat as deletion.
-            let was_present = {
-                let idx = index.lock().unwrap();
-                idx.by_path.contains_key(path)
-            };
-            content_hashes.lock().unwrap().remove(path);
-            if was_present {
-                index.lock().unwrap().remove_file(path);
-            }
+            remove_indexed_path(path, index, content_hashes);
         }
     }
     Ok(())

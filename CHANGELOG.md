@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- AST symbol searches drop obsolete paths after file and directory renames or deletions, including paths restored from an older cache.
 - The LSP bridge delivers watched-file notifications from Tower’s workspace index. With its default watcher settings, `rust-analyzer` now uses Tower’s filtered events and avoids a second set of inotify watches on ignored directories.
 - On Linux, directories excluded by `.towerignore` no longer consume inotify watches at daemon startup or when new directories appear.
 
