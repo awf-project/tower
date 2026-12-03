@@ -470,7 +470,7 @@ fn reconcile_workspace_with_before_commit<O: ReconciliationOperations>(
     let report = ReconciliationReport {
         added: staged.delta.additions.len(),
         removed: staged.delta.removals.len(),
-        unchanged: staged.eligible_paths - staged.delta.additions.len(),
+        unchanged: staged.unchanged,
     };
     *workspace = staged.workspace;
     *index = staged_index;
@@ -507,7 +507,7 @@ fn collect_reconciliation_inventory<O: ReconciliationOperations>(
 struct StagedReconciliation {
     workspace: ProjectWorkspace,
     delta: ReconciliationDelta,
-    eligible_paths: usize,
+    unchanged: usize,
 }
 
 fn stage_reconciliation<O: ReconciliationOperations>(
@@ -548,13 +548,18 @@ fn stage_reconciliation<O: ReconciliationOperations>(
             .get(&path)
             .expect("added paths originate from the completed inventory");
         record_reconciliation_metric(|metrics| metrics.content_reads += 1);
-        let content =
-            operations
-                .read_content(absolute_path)
-                .map_err(|source| ScanError::ContentRead {
+        let content = match operations.read_content(absolute_path) {
+            Ok(content) => content,
+            // As in the initial scan, leave an unreadable addition unindexed.
+            // A later modify event or reconciliation can pick it up once readable.
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => continue,
+            Err(source) => {
+                return Err(ScanError::ContentRead {
                     path: relative_path_buf(&path),
                     source,
-                })?;
+                });
+            }
+        };
         record_reconciliation_metric(|metrics| metrics.content_hashes += 1);
         let metadata = FileMetadata {
             size: content.len() as u64,
@@ -579,7 +584,7 @@ fn stage_reconciliation<O: ReconciliationOperations>(
     Ok(StagedReconciliation {
         workspace: staged_workspace,
         delta,
-        eligible_paths: inventory_paths.len(),
+        unchanged: current_paths.len() - removed_files.len(),
     })
 }
 
