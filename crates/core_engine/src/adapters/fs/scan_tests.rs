@@ -55,6 +55,7 @@ mod scan_integration {
     struct ScriptedOperations {
         paths: Vec<PathBuf>,
         metadata_error: Option<PathBuf>,
+        content_error: Option<(PathBuf, std::io::ErrorKind)>,
         content_reads: usize,
         content_hashes: usize,
     }
@@ -76,6 +77,11 @@ mod scan_integration {
 
         fn read_content(&mut self, path: &Path) -> Result<Vec<u8>, std::io::Error> {
             self.content_reads += 1;
+            if let Some((failed_path, kind)) = &self.content_error
+                && path == failed_path
+            {
+                return Err(std::io::Error::from(*kind));
+            }
             std::fs::read(path)
         }
 
@@ -1277,6 +1283,86 @@ mod scan_integration {
     }
 
     #[test]
+    fn directory_rename_reconciles_readable_siblings_and_retries_denied_files() {
+        let root = TempDir::new().unwrap();
+        let db = TempDir::new().unwrap();
+        let (mut storage, mut workspace, mut index) = open_storage(db.path());
+        for path in ["old/blocked.rs", "old/readable.rs", "keep.rs"] {
+            write_file(root.path(), path, b"fn fixture() {}");
+        }
+        reconcile_workspace(root.path(), &mut storage, &mut workspace, &mut index).unwrap();
+        fs::rename(root.path().join("old"), root.path().join("new")).unwrap();
+        let denied = root.path().join("new/blocked.rs");
+        let mut operations = ScriptedOperations {
+            paths: vec![
+                denied.clone(),
+                root.path().join("new/readable.rs"),
+                root.path().join("keep.rs"),
+            ],
+            metadata_error: None,
+            content_error: Some((denied.clone(), std::io::ErrorKind::Other)),
+            content_reads: 0,
+            content_hashes: 0,
+        };
+
+        // An unexpected I/O failure must still leave the previous inventory intact.
+        let error = reconcile_workspace_with(
+            root.path(),
+            &mut storage,
+            &mut workspace,
+            &mut index,
+            &mut operations,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, ScanError::ContentRead { path, .. } if path == Path::new("new/blocked.rs"))
+        );
+        assert_eq!(index.posting_count(&Token::new("old")), 2);
+
+        operations.content_error = Some((denied, std::io::ErrorKind::PermissionDenied));
+        let report = reconcile_workspace_with(
+            root.path(),
+            &mut storage,
+            &mut workspace,
+            &mut index,
+            &mut operations,
+        )
+        .unwrap();
+        assert_eq!((report.added, report.removed, report.unchanged), (1, 2, 1));
+        drop(storage);
+        let (mut storage, mut workspace, mut index) = open_storage(db.path());
+        assert_eq!(index.posting_count(&Token::new("old")), 0);
+        assert!(
+            workspace
+                .get_by_path(&RelativePath::new("new/readable.rs"))
+                .is_some()
+        );
+        assert!(
+            workspace
+                .get_by_path(&RelativePath::new("new/blocked.rs"))
+                .is_none()
+        );
+
+        operations.content_error = None;
+        let retry = reconcile_workspace_with(
+            root.path(),
+            &mut storage,
+            &mut workspace,
+            &mut index,
+            &mut operations,
+        )
+        .unwrap();
+        assert_eq!((retry.added, retry.removed, retry.unchanged), (1, 0, 2));
+        let id = workspace
+            .get_by_path(&RelativePath::new("new/blocked.rs"))
+            .unwrap();
+        assert_eq!(
+            storage.get(id).unwrap().content_hash,
+            Some(content_hash_of(b"fn fixture() {}"))
+        );
+    }
+
+    #[test]
     fn reconciliation_failure_is_atomic_and_first_clean_retry_succeeds() {
         let root = TempDir::new().unwrap();
         write_file(root.path(), "survivor.rs", b"fn survivor() {}");
@@ -1301,6 +1387,7 @@ mod scan_integration {
         let mut failing = ScriptedOperations {
             paths: vec![addition.clone(), survivor.clone()],
             metadata_error: Some(survivor.clone()),
+            content_error: None,
             content_reads: 0,
             content_hashes: 0,
         };
@@ -1414,6 +1501,7 @@ mod scan_integration {
         let mut operations = ScriptedOperations {
             paths: vec![survivor],
             metadata_error: None,
+            content_error: None,
             content_reads: 0,
             content_hashes: 0,
         };

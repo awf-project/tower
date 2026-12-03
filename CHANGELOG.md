@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Renaming a directory containing an unreadable file now removes obsolete VFS paths and indexes its readable files, including after a daemon restart.
+
 ## [0.1.5] - 2026-12-03
 
 ### Fixed
