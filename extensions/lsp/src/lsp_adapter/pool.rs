@@ -64,6 +64,13 @@ use extension_protocol::{TypeHierarchyQuery, TypeHierarchyResult};
 pub trait PooledSession:
     CodeIntelligencePort + NavigationPort + DocumentSyncPort + Send + Sync
 {
+    fn watched_file_changed(
+        &self,
+        path: &std::path::Path,
+        project_root: &std::path::Path,
+        kind: lsp_types::FileChangeType,
+    );
+
     /// True if the reader thread has set EOF (server died or exited).
     /// The pool checks this on every request to detect crashes.
     fn is_dead(&self) -> bool;
@@ -306,6 +313,25 @@ pub struct SessionPool {
 }
 
 impl SessionPool {
+    /// One manifest can interest multiple language sessions, including sessions
+    /// that do not serve the manifest's extension. Never spawn a server for a watch.
+    pub(crate) fn watched_file_changed(&self, rel_path: &str, kind: lsp_types::FileChangeType) {
+        let sessions: Vec<_> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(key, entry)| (key.root.clone(), Arc::clone(&entry.session)))
+            .collect();
+        if sessions.is_empty() {
+            return;
+        }
+        let path = self.workspace_root.join(rel_path);
+        for (root, session) in sessions {
+            session.watched_file_changed(&path, &root, kind);
+        }
+    }
+
     #[must_use]
     pub(crate) fn operation_timeout(&self) -> Option<Duration> {
         self.operation_timeout
@@ -1326,6 +1352,13 @@ mod tests {
     }
 
     impl PooledSession for FakeSession {
+        fn watched_file_changed(
+            &self,
+            _: &std::path::Path,
+            _: &std::path::Path,
+            _: lsp_types::FileChangeType,
+        ) {
+        }
         fn plan_safe_delete(
             &self,
             request: &SafeDeleteSemanticRequest,

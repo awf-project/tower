@@ -245,7 +245,7 @@ impl EventProcessor {
         let Some(publisher) = self.publication.clone() else {
             return self.apply_event(event);
         };
-        // The OS watches build and database directories too. Staging a full
+        // A watched directory can contain ignored entries. Staging a full
         // index for every ignored write can starve subsequent source events.
         let untracked_and_excluded = |path: &Path| {
             self.to_relative(path).is_some_and(|rel| {

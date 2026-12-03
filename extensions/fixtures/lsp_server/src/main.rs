@@ -293,6 +293,20 @@ impl Server {
                 .as_str()
                 .or_else(|| params["item"]["uri"].as_str())
                 .unwrap_or("file:///workspace/src/lib.rs");
+            if self.mode == "watched_files" {
+                if method == "initialized" {
+                    wire::send(&json!({
+                        "jsonrpc":"2.0", "id":"watch", "method":"client/registerCapability",
+                        "params":{"registrations":[{"id":"manifests","method":"workspace/didChangeWatchedFiles",
+                            "registerOptions":{"watchers":[{"globPattern":"**/Cargo.toml"}]}}]}
+                    }))?;
+                } else if method.is_empty() && message["id"] == "watch" {
+                    self.trace("watchRegistered", json!({"reply":message}))?;
+                    continue;
+                } else if method == "workspace/didChangeWatchedFiles" {
+                    self.trace("watchedFiles", params.clone())?;
+                }
+            }
             if method == "exit" {
                 break;
             }

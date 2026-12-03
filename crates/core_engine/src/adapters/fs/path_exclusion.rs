@@ -27,15 +27,20 @@ impl WorkspacePathExclusion {
     }
 
     pub(crate) fn walker(root: &Path) -> Walk {
-        WalkBuilder::new(root)
+        Self::walk_builder(root).build()
+    }
+
+    pub(crate) fn walk_builder(root: &Path) -> WalkBuilder {
+        let mut builder = WalkBuilder::new(root);
+        builder
             .follow_links(false)
             .require_git(false)
             .git_ignore(false)
             .git_exclude(false)
             .git_global(false)
             .add_custom_ignore_filename(TOWERIGNORE_FILE_NAME)
-            .hidden(true)
-            .build()
+            .hidden(true);
+        builder
     }
 
     fn validate_containment(&self, path: &RelativePath) -> Result<PathBuf, PathExclusionError> {

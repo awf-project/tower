@@ -4,7 +4,7 @@
 //! LSP tools (`tower_lsp_diagnostics`, `tower_lsp_definition`,
 //! `tower_lsp_references`, `tower_lsp_hover`, `tower_lsp_implementations`,
 //! `tower_lsp_rename`) over the extension protocol and
-//! subscribes to `event/fileChanged` and `event/fileDeleted` for document sync.
+//! consumes indexed, changed and deleted paths for workspace watches and document sync.
 //!
 //! # Push path (spec 27 O1)
 //!
@@ -136,6 +136,7 @@ fn tool_manifest() -> InitResult {
                         },
                     ],
                     events: vec![
+                        "event/fileIndexed".to_owned(),
                         "event/fileChanged".to_owned(),
                         "event/fileDeleted".to_owned(),
                     ],
@@ -367,7 +368,6 @@ fn main() {
             }
 
             "deliverEvent" => {
-                // The host delivers fileChanged or fileDeleted events.
                 if let Some(ref mut p) = pool {
                     handle_event(params_val, p, &workspace_root);
                     processed_events = processed_events.saturating_add(1);
@@ -421,14 +421,9 @@ fn handle_event(params: Value, pool: &mut LspSessionPool, workspace_root: &std::
     }
 
     match event_type {
-        "FileIndexed" | "FileChanged" => {
-            // Update the document in any session that handles this file's extension.
-            pool.on_file_changed(path, workspace_root);
-        }
-        "FileDeleted" => {
-            // Close the document in any session that handles this file's extension.
-            pool.on_file_deleted(path, workspace_root);
-        }
+        "FileIndexed" => pool.on_file_indexed(path),
+        "FileChanged" => pool.on_file_changed(path, workspace_root),
+        "FileDeleted" => pool.on_file_deleted(path),
         _ => {}
     }
 }
