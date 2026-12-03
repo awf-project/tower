@@ -10,10 +10,10 @@
 //!      ◄──Initialized── (tools: find_symbols, search_symbols, get_outline, read_symbol, reindex,
 //!                        replace_symbol_body, insert_before_symbol, insert_after_symbol,
 //!                        delete_symbol)
-//!                       (events: event/fileIndexed, event/fileChanged)
+//!                       (events: event/fileIndexed, event/fileChanged, event/fileDeleted)
 //!      ──invokeTool───► (tool_name, params)
 //!      ◄──ToolResult──
-//!      ──deliverEvent─► (FileIndexed | FileChanged)
+//!      ──deliverEvent─► (FileIndexed | FileChanged | FileDeleted)
 //!      ◄──Ack──────────
 //!      ──shutdown─────►
 //!      ◄──Ack──────────
@@ -26,6 +26,7 @@
 //! - `fileIndexed`/`fileChanged`: host_call `workspace/readFile` → tree-sitter parse
 //!   → update the in-memory index, persisted via `index/put` in batches (see
 //!   [`persist`]).
+//! - `fileDeleted`: evict the path and its content hash without reading the filesystem.
 //! - Tools: read from the in-process `SymbolIndex`; `get_outline`/`find_symbols`/
 //!   `read_symbol` call `workspace/readFile` for per-file operations.
 //! - `reindex`: calls `workspace/listFiles` + per-file `workspace/readFile`, rebuilds
@@ -66,6 +67,7 @@ fn main() {
     // Extension-wide mutable state (serial protocol, no concurrency).
     let index: Mutex<SymbolIndex> = Mutex::new(SymbolIndex::default());
     let content_hashes: Mutex<HashMap<String, u64>> = Mutex::new(HashMap::new());
+    let mut has_restored_index = false;
     let mut processed_events = 0_u64;
 
     let mut lines = stdin.lock().lines();
@@ -144,7 +146,7 @@ fn main() {
                         },
                         ToolDecl {
                             name: "search_symbols".to_owned(),
-                            description: "Search the in-memory cross-file symbol index for symbols matching a given name and optional kind. The index is built incrementally as files are indexed (event-driven) and updated via fileIndexed/fileChanged events.".to_owned(),
+                            description: "Search the in-memory cross-file symbol index for symbols matching a given name and optional kind. The index tracks files as they are indexed, changed, or deleted.".to_owned(),
                             schema_json: r#"{"type":"object","properties":{"name":{"type":"string","description":"Exact symbol name to search for"},"kind":{"type":"string","description":"Optional symbol kind filter: function|struct|enum|trait|impl|method|module|type_alias|const|static|macro_def|class"}},"required":["name"]}"#.to_owned(),
                         },
                         ToolDecl {
@@ -186,6 +188,7 @@ fn main() {
                     events: vec![
                         "event/fileIndexed".to_owned(),
                         "event/fileChanged".to_owned(),
+                        "event/fileDeleted".to_owned(),
                     ],
                     capabilities: vec![
                         Capability::ReadFile,
@@ -219,12 +222,13 @@ fn main() {
                     &mut out,
                     &mut lines,
                     &mut next_hcall_id,
-                    "ast/symbols",
+                    crate::index::SYMBOLS_KEY,
                 );
                 if let Ok(bytes) = loaded
                     && let Some(idx) = SymbolIndex::from_bytes(&bytes)
                 {
                     *index.lock().unwrap() = idx;
+                    has_restored_index = true;
                 }
 
                 let resp = Response::Initialized(result);
@@ -251,6 +255,17 @@ fn main() {
                         (Some(epoch), Some(delivered_events))
                             if delivered_events == processed_events =>
                         {
+                            // The initial snapshot replays every eligible file. Only paths
+                            // parsed this session have hashes, so we can also clear entries
+                            // left by older versions or moves while the daemon was stopped.
+                            if has_restored_index {
+                                let hashes = content_hashes.lock().unwrap();
+                                index
+                                    .lock()
+                                    .unwrap()
+                                    .retain_files(|path| hashes.contains_key(path));
+                                has_restored_index = false;
+                            }
                             Ok(serde_json::json!({
                                 "epoch": epoch,
                                 "processed_events": processed_events,
@@ -307,22 +322,19 @@ fn main() {
             }
 
             "deliverEvent" => {
-                // params is the Event struct (or just path-containing JSON).
-                // The host sends event as {"type":"FileIndexed","file_id":..,"path":..}
-                // or wrapped in Request::DeliverEvent envelope.
-                let path = extract_event_path(&params_val);
-
-                if let Some(path_str) = path {
-                    // Re-index this file: readFile → parse → update index → persist.
-                    let reindex_result = tools::reindex_single_path(
-                        &path_str,
+                // Accept the bare event and the Request::DeliverEvent envelope.
+                let event = params_val.get("data").unwrap_or(&params_val);
+                if let Some(path) = event.get("path").and_then(|v| v.as_str()) {
+                    if event["type"] == "FileDeleted" {
+                        tools::remove_indexed_path(path, &index, &content_hashes);
+                    } else if let Err(e) = tools::reindex_single_path(
+                        path,
                         &index,
                         &content_hashes,
                         &mut out,
                         &mut lines,
                         &mut next_hcall_id,
-                    );
-                    if let Err(e) = reindex_result {
+                    ) {
                         // UN1: log but do not crash — continue serving other files.
                         let _ = protocol::host_call_log(
                             &mut out,
@@ -391,29 +403,6 @@ fn persist_if_due<W, R>(
         index.persist()
     };
     // Released the lock before the host call.
-    let _ = protocol::host_call_index_put(out, lines, next_id, "ast/symbols", bytes);
+    let _ = protocol::host_call_index_put(out, lines, next_id, crate::index::SYMBOLS_KEY, bytes);
     persistence.persisted(now);
-}
-
-/// Extract the `path` field from a `deliverEvent` params value.
-///
-/// The host sends params as either:
-/// - A `Request::DeliverEvent(Event)` adjacently-tagged value:
-///   `{"type":"DeliverEvent","data":{"type":"FileIndexed","file_id":1,"path":"src/lib.rs"}}`
-/// - Or just the Event directly:
-///   `{"type":"FileIndexed","file_id":1,"path":"src/lib.rs"}`
-///
-/// We try both shapes.
-fn extract_event_path(params: &serde_json::Value) -> Option<String> {
-    // Shape 1: adjacently-tagged Request::DeliverEvent
-    if let Some(data) = params.get("data")
-        && let Some(path) = data.get("path").and_then(|v| v.as_str())
-    {
-        return Some(path.to_owned());
-    }
-    // Shape 2: bare Event
-    if let Some(path) = params.get("path").and_then(|v| v.as_str()) {
-        return Some(path.to_owned());
-    }
-    None
 }

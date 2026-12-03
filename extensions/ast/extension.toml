@@ -7,7 +7,7 @@ activation = "eager"
 
 # U3: eager activation requires event subscriptions to be declared here.
 [events]
-subscribe = ["event/fileIndexed", "event/fileChanged"]
+subscribe = ["event/fileIndexed", "event/fileChanged", "event/fileDeleted"]
 
 [capabilities]
 required = ["read_file", "list_files", "index_get", "index_put", "request_apply_edits", "log"]
@@ -25,7 +25,7 @@ schema_json = '{"type":"object","properties":{"path":{"type":"string","descripti
 
 [[tools]]
 name        = "search_symbols"
-description = "Search the in-memory cross-file symbol index for symbols matching a given name and optional kind. The index is built incrementally as files are indexed (event-driven) and updated via fileIndexed/fileChanged events."
+description = "Search the in-memory cross-file symbol index for symbols matching a given name and optional kind. The index tracks files as they are indexed, changed, or deleted."
 schema_json = '{"type":"object","properties":{"name":{"type":"string","description":"Exact symbol name to search for"},"kind":{"type":"string","description":"Optional symbol kind filter: function|struct|enum|trait|impl|method|module|type_alias|const|static|macro_def|class"}},"required":["name"]}'
 
 [[tools]]
