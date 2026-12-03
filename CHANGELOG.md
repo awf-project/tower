@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Linux and BSD, the filesystem watcher registers only the directories that `.towerignore` and hidden-path rules keep in the index. Excluded dependency, build and data directories no longer exhaust the OS watch limit and stop the daemon from starting.
 - A failed workspace preparation logs its cause, including the watcher error and a hint when the OS watch limit is reached.
 
 ## [0.1.4] - 2026-11-30

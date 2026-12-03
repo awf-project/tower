@@ -38,6 +38,34 @@ impl WorkspacePathExclusion {
             .build()
     }
 
+    /// Whether the scan walker would skip the directory at `path`, and with it
+    /// every path beneath it: a hidden component or a `.towerignore` rule that
+    /// matches the directory or one of its ancestors.
+    pub(crate) fn excludes_directory(
+        &self,
+        path: &RelativePath,
+    ) -> Result<bool, PathExclusionError> {
+        let candidate = self.validate_containment(path)?;
+        if path
+            .as_str()
+            .split('/')
+            .any(|component| component.starts_with('.') && component != ".")
+        {
+            return Ok(true);
+        }
+        let relative = candidate
+            .strip_prefix(&self.root)
+            .map_err(|_| PathExclusionError::OutsideWorkspace)?;
+        let mut directory = self.root.clone();
+        for component in relative.components() {
+            directory.push(component);
+            if self.ignore_match(&directory, true)?.is_ignore() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn validate_containment(&self, path: &RelativePath) -> Result<PathBuf, PathExclusionError> {
         let relative = Path::new(path.as_str());
         for component in relative.components() {

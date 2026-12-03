@@ -43,24 +43,24 @@
 //! This ensures the watcher thread never brings down the host process.
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
-#[cfg(feature = "testing")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use notify::event::{ModifyKind, RenameMode};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, WatcherKind};
 
 use super::RenameCoordinator;
 use super::debounce::debounce_events;
 use super::error::WatcherError;
 use super::event_processor::{EventProcessor, WatchEvent};
+use super::watch_plan::{PlannedWatch, included_files, plan_watches};
 use crate::adapters::fs::WorkspacePathExclusion;
 use crate::adapters::fs::scan::ScanError;
+use crate::domain::RelativePath;
 use crate::domain::index::InvertedIndex;
 use crate::domain::workspace::ProjectWorkspace;
 use crate::ports::{DocumentSyncPort, ExtensionHostPort, NoOpDocumentSync, StoragePort};
@@ -113,7 +113,9 @@ enum WorkerMessage {
 pub struct NotifyWatcherAdapter {
     /// The `notify` watcher; wrapped in `Option` so `Drop` can explicitly drop
     /// it before `sender` to deregister the OS watch before closing the channel.
-    watcher: Option<RecommendedWatcher>,
+    /// The worker only holds a weak reference, used to register directories
+    /// that appear after startup, so this is the owning one.
+    watcher: Option<Arc<Mutex<RecommendedWatcher>>>,
     /// Sender half of the event channel; wrapped in `Option` so `Drop` can
     /// explicitly drop it (closing the channel) before joining the worker thread.
     sender: Option<Sender<WorkerMessage>>,
@@ -324,10 +326,28 @@ impl NotifyWatcherAdapter {
         })
         .map_err(WatcherError::NotifyInit)?;
 
-        // Register the root directory for recursive watching.
-        watcher
-            .watch(&root, RecursiveMode::Recursive)
-            .map_err(WatcherError::NotifyWatch)?;
+        // FSEvents and ReadDirectoryChangesW watch a whole tree for the cost of
+        // one subscription: excluded paths are filtered per event downstream.
+        // The per-directory backends register only included directories; see
+        // `watch_plan`.
+        let mut registrar = None;
+        match RecommendedWatcher::kind() {
+            WatcherKind::Inotify | WatcherKind::Kqueue => {
+                let mut partial = HashSet::new();
+                register_planned(&mut watcher, &plan_watches(&root), &mut partial, true)?;
+                registrar = Some(partial);
+            }
+            _ => watcher
+                .watch(&root, RecursiveMode::Recursive)
+                .map_err(WatcherError::NotifyWatch)?,
+        }
+        let watcher = Arc::new(Mutex::new(watcher));
+        let mut registrar = registrar.map(|partial| DirectoryRegistrar {
+            watcher: Arc::downgrade(&watcher),
+            root: root.clone(),
+            exclusion: Arc::clone(&path_exclusion),
+            partial,
+        });
 
         // Spawn the worker thread that drains the channel.
         let mut processor = EventProcessor::new(root, workspace, index, storage, extension_host)
@@ -363,42 +383,37 @@ impl NotifyWatcherAdapter {
             .spawn(move || {
                 // `rx.into_iter()` blocks until the Sender is dropped.
                 for message in rx.into_iter() {
-                    if worker_cancelled.load(Ordering::Acquire) { break; }
+                    if worker_cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
                     match message {
                         WorkerMessage::Event(event) => {
-                            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                processor.process_event(event)
-                            }));
-                            match result {
-                                Ok(Ok(())) => {}
-                                Ok(Err(e)) => {
-                                    eprintln!("[tower/watcher] process_event error: {e}");
-                                }
-                                Err(payload) => {
-                                    let msg = payload
-                                        .downcast_ref::<&str>()
-                                        .copied()
-                                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                                        .unwrap_or("(unknown panic payload)");
-                                    eprintln!(
-                                        "[tower/watcher] process_event panicked (event dropped): {msg}"
-                                    );
-                                }
+                            // Files written into a new directory before its
+                            // watch exists produce no event of their own.
+                            let unseen_files = registrar
+                                .as_mut()
+                                .map(|registrar| registrar.track(&event))
+                                .unwrap_or_default();
+                            process_guarded(&mut processor, event);
+                            for file in unseen_files {
+                                process_guarded(&mut processor, WatchEvent::Create(file));
                             }
                         }
                         WorkerMessage::CatchUp(acknowledgement) => {
-                            let result = processor.reconcile_workspace().map(|_| ()).map_err(
-                                |source| match source {
-                                    ScanError::Persistence { source, .. } => {
-                                        WatcherError::Storage(source)
-                                    }
-                                    source => WatcherError::Storage(
-                                        crate::ports::PortError::ReadFailed(format!(
-                                            "catch_up failed: {source}"
-                                        )),
-                                    ),
-                                },
-                            );
+                            let result =
+                                processor
+                                    .reconcile_workspace()
+                                    .map(|_| ())
+                                    .map_err(|source| match source {
+                                        ScanError::Persistence { source, .. } => {
+                                            WatcherError::Storage(source)
+                                        }
+                                        source => WatcherError::Storage(
+                                            crate::ports::PortError::ReadFailed(format!(
+                                                "catch_up failed: {source}"
+                                            )),
+                                        ),
+                                    });
                             let _ = acknowledgement.send(result);
                         }
                         WorkerMessage::Barrier(acknowledgement) => {
@@ -516,6 +531,134 @@ impl Drop for NotifyWatcherAdapter {
                 eprintln!("[tower/watcher] worker thread panicked: {e:?}");
             }
         }
+    }
+}
+
+/// Apply one event on the worker thread; see the `catch_unwind` decision in
+/// [`NotifyWatcherAdapter::with_publication`].
+fn process_guarded(processor: &mut EventProcessor, event: WatchEvent) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        processor.process_event(event)
+    }));
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            eprintln!("[tower/watcher] process_event error: {e}");
+        }
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("(unknown panic payload)");
+            eprintln!("[tower/watcher] process_event panicked (event dropped): {msg}");
+        }
+    }
+}
+
+// ── Per-directory registration ────────────────────────────────────────────────
+
+/// Register `plan`, recording its non-recursive watches in `partial`.
+///
+/// Only an exhausted watch limit fails the call, since every later watch
+/// would fail too; that is also the case for the first entry when `required`.
+/// Any other refused directory (no read permission, removed meanwhile) is
+/// logged and left unwatched, as a recursive watch does for its descendants.
+fn register_planned(
+    watcher: &mut RecommendedWatcher,
+    plan: &[PlannedWatch],
+    partial: &mut HashSet<PathBuf>,
+    required: bool,
+) -> Result<(), WatcherError> {
+    for (position, planned) in plan.iter().enumerate() {
+        match watcher.watch(&planned.path, planned.mode) {
+            Ok(()) => {
+                if planned.mode == RecursiveMode::NonRecursive {
+                    partial.insert(planned.path.clone());
+                }
+            }
+            Err(error)
+                if (required && position == 0)
+                    || matches!(error.kind, notify::ErrorKind::MaxFilesWatch) =>
+            {
+                return Err(WatcherError::NotifyWatch(error));
+            }
+            Err(error) => {
+                eprintln!(
+                    "[tower/watcher] not watching {}: {error}",
+                    planned.path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extends the per-directory watches as directories appear under the
+/// non-recursive ones, on the worker thread.
+struct DirectoryRegistrar {
+    watcher: Weak<Mutex<RecommendedWatcher>>,
+    root: PathBuf,
+    exclusion: Arc<WorkspacePathExclusion>,
+    /// Directories watched non-recursively. A directory created under one of
+    /// them is covered by no watch until it is registered here.
+    partial: HashSet<PathBuf>,
+}
+
+impl DirectoryRegistrar {
+    /// Update the watches for `event`; returns the files already present in a
+    /// directory it registered.
+    fn track(&mut self, event: &WatchEvent) -> Vec<PathBuf> {
+        match event {
+            WatchEvent::Create(path) => self.appeared(path),
+            WatchEvent::Rename { from, to } => {
+                self.disappeared(from);
+                self.appeared(to)
+            }
+            WatchEvent::Delete(path) => {
+                self.disappeared(path);
+                Vec::new()
+            }
+            WatchEvent::Modify(_) => Vec::new(),
+        }
+    }
+
+    fn appeared(&mut self, path: &Path) -> Vec<PathBuf> {
+        if !path
+            .parent()
+            .is_some_and(|parent| self.partial.contains(parent))
+        {
+            return Vec::new();
+        }
+        if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+            return Vec::new();
+        }
+        let Some(relative) = path
+            .strip_prefix(&self.root)
+            .ok()
+            .and_then(|relative| relative.to_str())
+            .map(RelativePath::new)
+        else {
+            return Vec::new();
+        };
+        if self.exclusion.excludes_directory(&relative).unwrap_or(true) {
+            return Vec::new();
+        }
+        let Some(watcher) = self.watcher.upgrade() else {
+            return Vec::new();
+        };
+        let plan = plan_watches(path);
+        let mut watcher = watcher.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Err(error) = register_planned(&mut watcher, &plan, &mut self.partial, false) {
+            eprintln!("[tower/watcher] not watching {}: {error}", path.display());
+        }
+        drop(watcher);
+        included_files(path)
+    }
+
+    fn disappeared(&mut self, path: &Path) {
+        self.partial
+            .retain(|directory| !directory.starts_with(path));
     }
 }
 

@@ -38,6 +38,7 @@ pub mod error;
 pub mod event_processor;
 mod notify_watcher;
 mod staged_storage;
+mod watch_plan;
 
 pub use error::WatcherError;
 pub use event_processor::{EventProcessor, WatchEvent};

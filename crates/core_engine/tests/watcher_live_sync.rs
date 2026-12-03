@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use core_engine::adapters::SledStorageAdapter;
 use core_engine::adapters::watcher::NotifyWatcherAdapter;
+use core_engine::domain::RelativePath;
 use core_engine::domain::index::{FileSearch, InvertedIndex};
 use core_engine::domain::workspace::ProjectWorkspace;
 use core_engine::ports::NoOpExtensionHost;
@@ -234,6 +235,94 @@ fn live_sync_delete_file_removed_from_vfs_and_index() {
     assert!(
         removed,
         "temp_module.rs must be removed from the VFS/index within {DEADLINE:?} after deletion"
+    );
+}
+
+// ── Watches limited to included directories ───────────────────────────────────
+
+fn is_tracked(workspace: &RwLock<ProjectWorkspace>, path: &str) -> bool {
+    workspace
+        .read()
+        .unwrap()
+        .get_by_path(&RelativePath::new(path))
+        .is_some()
+}
+
+/// Files in included directories nested under an excluded sibling stay live,
+/// and the excluded directory contributes nothing.
+#[test]
+fn live_sync_follows_included_directories_beside_excluded_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let db_path = root.join(".tower").join("db");
+    std::fs::create_dir_all(&db_path).unwrap();
+    std::fs::create_dir_all(root.join("app/vendor/pkg")).unwrap();
+    std::fs::create_dir_all(root.join("app/src/deep")).unwrap();
+    std::fs::write(root.join(".towerignore"), b"vendor/\n").unwrap();
+
+    let (storage, workspace, index) = SledStorageAdapter::open(&db_path).expect("sled must open");
+    let workspace = Arc::new(RwLock::new(workspace));
+    let index = Arc::new(RwLock::new(index));
+    let _watcher = start_watcher(
+        root.clone(),
+        Arc::clone(&workspace),
+        index,
+        storage.try_clone(),
+    );
+
+    std::fs::write(root.join("app/vendor/pkg/dep.rs"), b"fn dep() {}").unwrap();
+    std::fs::write(root.join("app/src/deep/live.rs"), b"fn live() {}").unwrap();
+
+    assert!(
+        wait_until(DEADLINE, INTERVAL, || is_tracked(
+            &workspace,
+            "app/src/deep/live.rs"
+        )),
+        "a file under an included directory must be indexed within {DEADLINE:?}"
+    );
+    assert!(!is_tracked(&workspace, "app/vendor/pkg/dep.rs"));
+}
+
+/// A directory created after startup directly under a directory that holds an
+/// excluded one is watched, including files written before its watch existed.
+#[test]
+fn live_sync_registers_directories_created_after_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let db_path = root.join(".tower").join("db");
+    std::fs::create_dir_all(&db_path).unwrap();
+    std::fs::create_dir_all(root.join("vendor")).unwrap();
+    std::fs::write(root.join(".towerignore"), b"vendor/\n").unwrap();
+
+    let (storage, workspace, index) = SledStorageAdapter::open(&db_path).expect("sled must open");
+    let workspace = Arc::new(RwLock::new(workspace));
+    let index = Arc::new(RwLock::new(index));
+    let _watcher = start_watcher(
+        root.clone(),
+        Arc::clone(&workspace),
+        index,
+        storage.try_clone(),
+    );
+
+    // Written in one burst: the nested file can land before any watch on
+    // `fresh/nested` exists.
+    std::fs::create_dir_all(root.join("fresh/nested")).unwrap();
+    std::fs::write(root.join("fresh/nested/early.rs"), b"fn early() {}").unwrap();
+    assert!(
+        wait_until(DEADLINE, INTERVAL, || is_tracked(
+            &workspace,
+            "fresh/nested/early.rs"
+        )),
+        "a file written with its new directory must be indexed within {DEADLINE:?}"
+    );
+
+    std::fs::write(root.join("fresh/nested/later.rs"), b"fn later() {}").unwrap();
+    assert!(
+        wait_until(DEADLINE, INTERVAL, || is_tracked(
+            &workspace,
+            "fresh/nested/later.rs"
+        )),
+        "a file written once the new directory is watched must be indexed within {DEADLINE:?}"
     );
 }
 
