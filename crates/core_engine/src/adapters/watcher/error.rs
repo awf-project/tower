@@ -31,6 +31,11 @@ impl fmt::Display for WatcherError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotifyInit(e) => write!(f, "watcher initialisation failed: {e}"),
+            Self::NotifyWatch(e) if matches!(e.kind, notify::ErrorKind::MaxFilesWatch) => write!(
+                f,
+                "watcher watch path failed: {e} Exclude more directories in .towerignore \
+                 or raise the OS limit (fs.inotify.max_user_watches on Linux)"
+            ),
             Self::NotifyWatch(e) => write!(f, "watcher watch path failed: {e}"),
             Self::ChannelClosed => write!(f, "watcher event channel closed"),
             Self::Storage(e) => write!(f, "watcher storage error: {e}"),

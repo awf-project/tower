@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A failed workspace preparation logs its cause, including the watcher error and a hint when the OS watch limit is reached.
+
 ## [0.1.4] - 2026-11-30
 
 ## [0.1.3] - 2026-11-26

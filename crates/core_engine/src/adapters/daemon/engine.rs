@@ -817,6 +817,7 @@ pub fn start_workspace_preparation(
                 &instrumentation,
             );
             if let Err(error) = &result {
+                let _ = writeln!(std::io::stderr(), "tower: {error}");
                 publish_preparation_failure(&worker_readiness, failure_class(error));
             }
             *worker_shared
@@ -977,7 +978,16 @@ fn prepare_workspace_resources(
         Arc::clone(&rename_coordinator),
         Some(Arc::clone(&cancellation.cancelled)),
     )
-    .map_err(|_| PreparationError::WatcherRegistration)?;
+    .map_err(|error| {
+        // The readiness state only carries the failure class; without this
+        // line an operator cannot tell a watch-limit exhaustion from any other
+        // registration failure.
+        let _ = writeln!(
+            std::io::stderr(),
+            "tower: filesystem watcher registration failed: {error}"
+        );
+        PreparationError::WatcherRegistration
+    })?;
     readiness
         .transition_daemon(DaemonLifecycle::Starting {
             phase: StartupPhase::WatcherCatchingUp,
