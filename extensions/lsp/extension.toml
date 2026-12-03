@@ -10,7 +10,7 @@ activation = "eager"
 
 # U1: subscribe to fileChanged and fileDeleted for document sync (spec 27 EV1).
 [events]
-subscribe = ["event/fileChanged", "event/fileDeleted"]
+subscribe = ["event/fileIndexed", "event/fileChanged", "event/fileDeleted"]
 
 [capabilities]
 required = ["read_file", "notify", "log", "request_apply_edits"]

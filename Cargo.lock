@@ -1484,11 +1484,13 @@ dependencies = [
  "extension_protocol",
  "extension_sidecar_harness",
  "fixture_lsp_server",
+ "globset",
  "lsp-types",
  "serde",
  "serde_json",
  "tempfile",
  "toml",
+ "url",
 ]
 
 [[package]]

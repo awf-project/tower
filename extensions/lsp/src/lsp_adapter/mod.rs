@@ -13,7 +13,7 @@
 //!   in the initialize params so rust-analyzer emits it)
 //! - `$/progress` with `kind: "end"` → [`mark_ready`] (generic fallback, suppressed once
 //!   any `experimental/serverStatus` notification has been seen)
-//! - `client/registerCapability`, `window/workDoneProgress/create` → [`ack`]
+//! - Dynamic file watches update per-session registrations; progress tokens receive an acknowledgement.
 //!   (empty result, best-effort)
 //! - Unknown methods → silently ignored (read loop survives)
 //!
@@ -61,6 +61,7 @@ pub mod documents;
 pub mod jsonrpc;
 pub mod pool;
 pub mod position_map;
+mod watched_files;
 
 pub use pool::SessionPool;
 
@@ -602,8 +603,7 @@ impl Dispatcher {
     }
 }
 
-/// Reply to a server→client request with an empty `result` — we accept dynamic
-/// capability registration / progress-token creation without acting on them.
+/// Acknowledge a progress-token creation request.
 ///
 /// Write failures are intentionally ignored (best-effort): a lost ack does not
 /// break the session, and surfacing it would mask the real query result.
@@ -675,11 +675,7 @@ fn build_dispatcher(
         }),
     );
 
-    let w = writer.clone();
-    dispatcher.on_request(
-        "client/registerCapability",
-        Box::new(move |msg| ack(&w, msg)),
-    );
+    watched_files::install_handlers(&mut dispatcher, &state, &writer);
     let w = writer.clone();
     dispatcher.on_request(
         "window/workDoneProgress/create",
@@ -711,6 +707,7 @@ struct PushWaiter {
 /// `FakeSession::shared_state()` without exposing private fields.
 #[derive(Default)]
 pub struct SessionStateInner {
+    watched_files: watched_files::Registrations,
     /// Set once the server signals analysis settled. Until then, published
     /// diagnostics are not authoritative.
     ready: bool,
@@ -1207,12 +1204,8 @@ impl LspClientAdapter {
             .semantic_capabilities
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = capabilities;
-        self.write_until(&initialized, deadline).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::TimedOut {
-                return LspSessionError::Backend(extension_protocol::LspOutcomeCode::ServerTimeout);
-            }
-            LspSessionError::Backend(extension_protocol::LspOutcomeCode::ServerTransportError)
-        })?;
+        self.write_until(&initialized, deadline)
+            .map_err(classify_write_error)?;
         Ok(())
     }
 
@@ -2021,6 +2014,14 @@ impl DocumentSyncPort for LspClientAdapter {
     }
 }
 
+fn classify_write_error(error: std::io::Error) -> LspSessionError {
+    use extension_protocol::LspOutcomeCode;
+    LspSessionError::Backend(match error.kind() {
+        std::io::ErrorKind::TimedOut => LspOutcomeCode::ServerTimeout,
+        _ => LspOutcomeCode::ServerTransportError,
+    })
+}
+
 fn initialize_params(process_id: u32, root_uri: &str) -> Value {
     json!({
         "processId": process_id,
@@ -2031,7 +2032,8 @@ fn initialize_params(process_id: u32, root_uri: &str) -> Value {
                 "diagnostic": {},
             },
             "workspace": {
-                "fileOperations": { "willRename": true }
+                "fileOperations": { "willRename": true },
+                "didChangeWatchedFiles": { "dynamicRegistration": true, "relativePatternSupport": true }
             },
             "window": { "workDoneProgress": true },
             // rust-analyzer reads serverStatus capability at
@@ -2061,6 +2063,35 @@ impl Drop for LspClientAdapter {
 }
 
 impl pool::PooledSession for LspClientAdapter {
+    fn watched_file_changed(
+        &self,
+        path: &Path,
+        project_root: &Path,
+        kind: lsp_types::FileChangeType,
+    ) {
+        let matches = self
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .watched_files
+            .matches(path, project_root, kind);
+        if matches {
+            let notification = json!({
+                "jsonrpc": "2.0",
+                "method": watched_files::METHOD,
+                "params": {"changes": [{"uri": path_to_uri(path), "type": kind}]}
+            });
+            let result = self.operation_deadline().and_then(|deadline| {
+                self.write_until(&notification, deadline)
+                    .map_err(classify_write_error)
+            });
+            if let Err(error) = result {
+                eprintln!("[tower/lsp-ext] watched-file notification failed: {error}");
+            }
+        }
+    }
+
     fn plan_safe_delete(
         &self,
         request: &SafeDeleteSemanticRequest,
@@ -2967,9 +2998,13 @@ mod tests {
     const TEST_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
 
     #[test]
-    fn initialize_advertises_pull_diagnostics_client_capability() {
+    fn initialize_advertises_pull_diagnostics_and_dynamic_file_watches() {
         let params = initialize_params(42, "file:///workspace");
 
+        assert_eq!(
+            params["capabilities"]["workspace"]["didChangeWatchedFiles"],
+            json!({"dynamicRegistration": true, "relativePatternSupport": true})
+        );
         assert_eq!(
             params["capabilities"]["textDocument"]["diagnostic"],
             json!({})

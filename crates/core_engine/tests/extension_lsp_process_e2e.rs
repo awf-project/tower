@@ -3290,7 +3290,71 @@ fn type_hierarchy_empty_and_unavailable_results_use_supported_envelopes() {
     }
 }
 
-/// AC1: `lsp_extension` subscribes to `event/fileChanged` and `event/fileDeleted`.
+#[test]
+fn watched_manifests_use_the_existing_server_and_report_the_file_lifecycle() {
+    fn deliver(child: &mut RawLspChild, id: u64, event: &str, path: &str) {
+        child.write_frame(serde_json::json!({
+            "jsonrpc":"2.0", "id":id, "method":"deliverEvent",
+            "params":{"type":event, "file_id":1, "path":path}
+        }));
+        let ack = child.read_frame_bounded();
+        assert_eq!(ack["id"], id, "{ack}");
+        assert!(ack.get("result").is_some(), "{ack}");
+    }
+
+    let workspace = fake_lsp_workspace("watched_files");
+    let root = workspace.path();
+    fs::write(root.join("Cargo.toml"), "").unwrap();
+    let mut child = RawLspChild::spawn_with_workspace(Some(root));
+    initialize_raw_lsp_child_bounded(&mut child);
+    deliver(&mut child, 1, "FileIndexed", "Cargo.toml");
+    deliver(&mut child, 2, "FileIndexed", "src/lib.rs");
+    assert!(!root.join(".tower/fake_lsp.pids").exists());
+
+    deliver(&mut child, 3, "FileChanged", "src/lib.rs");
+    let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+    loop {
+        if read_trace(&workspace).iter().any(|entry| {
+            entry["event"] == "watchRegistered" && entry["reply"].get("result").is_some()
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "server did not register its watches"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    fs::write(root.join("Cargo.toml"), "[workspace]").unwrap();
+    deliver(&mut child, 4, "FileChanged", "Cargo.toml");
+    fs::write(root.join("src/Cargo.toml"), "").unwrap();
+    deliver(&mut child, 5, "FileChanged", "src/Cargo.toml");
+    fs::write(root.join("src/unmatched.txt"), "").unwrap();
+    deliver(&mut child, 6, "FileChanged", "src/unmatched.txt");
+    fs::remove_file(root.join("src/Cargo.toml")).unwrap();
+    deliver(&mut child, 7, "FileDeleted", "src/Cargo.toml");
+
+    let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+    let changes = loop {
+        let changes: Vec<_> = read_trace(&workspace)
+            .into_iter()
+            .filter(|entry| entry["event"] == "watchedFiles")
+            .flat_map(|entry| entry["changes"].as_array().unwrap().clone())
+            .collect();
+        if changes.iter().any(|change| change["type"] == 3) {
+            break changes;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing deletion; received {changes:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let expected = [("Cargo.toml", 2), ("src/Cargo.toml", 1), ("src/Cargo.toml", 3)]
+        .map(|(path, kind)| serde_json::json!({"uri":format!("file://{}", root.join(path).display()), "type":kind}));
+    assert_eq!(changes, expected);
+}
+
 #[test]
 fn lsp_process_subscribes_to_file_events() {
     let bin = lsp_extension_bin();

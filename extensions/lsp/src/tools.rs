@@ -1086,6 +1086,13 @@ mod tests {
     }
 
     impl crate::lsp_adapter::pool::PooledSession for PlanningSession {
+        fn watched_file_changed(
+            &self,
+            _: &std::path::Path,
+            _: &std::path::Path,
+            _: lsp_types::FileChangeType,
+        ) {
+        }
         fn plan_path_rename(
             &self,
             _: &extension_protocol::messages::PathRenamePlanningRequest,

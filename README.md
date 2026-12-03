@@ -166,7 +166,11 @@ changes, reconciles the eligible filesystem inventory at every daemon startup,
 and serves file/search tools from the repaired index.
 
 **`.towerignore` is the source of truth.** Tower does not inherit `.gitignore`. This keeps the agent
-visibility policy explicit and project-local.
+visibility policy explicit and project-local. On Linux, Tower registers an inotify watch on the
+workspace root and each eligible directory. Excluded subtrees consume no watches. Tower updates
+these subscriptions when directories move or the applicable `.towerignore` changes.
+Language servers such as `rust-analyzer` can register file patterns with Tower through LSP.
+Tower forwards matching workspace events, including changes to manifests like `Cargo.toml`.
 
 **Dependency search is opt-in per query.** Configure source roots in `.tower/config.toml`, then pass
 `scope: {"workspace": true, "dependencies": true}` to `tower_find_file` or `tower_search_text`.

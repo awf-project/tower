@@ -294,3 +294,51 @@ impl BoolExt for bool {
         !self
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_sync_watches_a_populated_tree_moved_out_of_an_ignored_directory() {
+    use core_engine::domain::RelativePath;
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join(".towerignore"), "target/\n").unwrap();
+    fs::create_dir_all(root.join("target/project/src")).unwrap();
+    fs::write(root.join("target/project/src/existing.rs"), "existing").unwrap();
+
+    let (storage, workspace, index) = SledStorageAdapter::open(&root.join(".tower/db")).unwrap();
+    let workspace = Arc::new(RwLock::new(workspace));
+    let _watcher = start_watcher(
+        root.into(),
+        workspace.clone(),
+        Arc::new(RwLock::new(index)),
+        storage,
+    );
+
+    let tracked = |path| {
+        workspace
+            .read()
+            .unwrap()
+            .get_by_path(&RelativePath::new(path))
+            .is_some()
+    };
+    fs::rename(root.join("target/project"), root.join("project")).unwrap();
+    assert!(wait_until(DEADLINE, INTERVAL, || tracked(
+        "project/src/existing.rs"
+    )));
+    fs::write(root.join("project/src/later.rs"), "later").unwrap();
+    assert!(wait_until(DEADLINE, INTERVAL, || tracked(
+        "project/src/later.rs"
+    )));
+
+    fs::rename(root.join("project"), root.join("target/project")).unwrap();
+    assert!(wait_until(DEADLINE, INTERVAL, || !tracked(
+        "project/src/later.rs"
+    )));
+    fs::create_dir_all(root.join("project/src")).unwrap();
+    fs::write(root.join("project/src/recreated.rs"), "recreated").unwrap();
+    assert!(wait_until(DEADLINE, INTERVAL, || tracked(
+        "project/src/recreated.rs"
+    )));
+}

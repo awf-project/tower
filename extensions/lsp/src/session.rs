@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -22,11 +23,12 @@ use extension_protocol::{TypeHierarchyQuery, TypeHierarchyResult, WorkspaceEditS
 /// The sidecar extension's LSP session manager.
 ///
 /// Wraps `SessionPool` and exposes document-sync helpers driven by the
-/// extension's `event/fileChanged` and `event/fileDeleted` subscriptions.
+/// extension's workspace event subscriptions.
 pub struct LspSessionPool {
     inner: SessionPool,
-    // Retained for future use (e.g. absolute path resolution in tool handlers).
-    #[allow(dead_code)]
+    // The host publishes both creations and edits as FileChanged. Its initial
+    // FileIndexed snapshot seeds membership without opening documents or starting servers.
+    indexed_paths: HashSet<String>,
     workspace_root: PathBuf,
 }
 
@@ -65,6 +67,7 @@ impl LspSessionPool {
         );
         Self {
             inner: pool,
+            indexed_paths: HashSet::new(),
             workspace_root,
         }
     }
@@ -74,6 +77,7 @@ impl LspSessionPool {
     pub(crate) fn with_session_pool_for_test(inner: SessionPool, workspace_root: PathBuf) -> Self {
         Self {
             inner,
+            indexed_paths: HashSet::new(),
             workspace_root,
         }
     }
@@ -184,35 +188,46 @@ impl LspSessionPool {
         decode_workspace_edit(raw, &self.workspace_root, resolver)
     }
 
-    /// Called when `event/fileChanged` is received.
-    ///
-    /// Reads the file content from disk (absolute path resolved against
-    /// `workspace_root`) and pushes `document_changed` to the session.
-    pub fn on_file_changed(&self, rel_path: &str, workspace_root: &std::path::Path) {
-        let path = RelativePath::new(rel_path);
-        if !self.inner.serves(&path) {
+    pub fn on_file_indexed(&mut self, rel_path: &str) {
+        if self.indexed_paths.insert(rel_path.to_owned()) {
+            self.inner
+                .watched_file_changed(rel_path, lsp_types::FileChangeType::CREATED);
+        }
+    }
+
+    pub fn on_file_changed(&mut self, rel_path: &str, workspace_root: &std::path::Path) {
+        let abs = workspace_root.join(rel_path);
+        // Legacy change notifications also cover the source of a rename.
+        if matches!(abs.try_exists(), Ok(false)) {
+            self.on_file_deleted(rel_path);
             return;
         }
-        let abs = workspace_root.join(rel_path);
-        match std::fs::read_to_string(&abs) {
-            Ok(text) => {
-                self.inner.document_changed(&path, &text);
-            }
-            Err(e) => {
-                eprintln!("[tower/lsp-ext] on_file_changed read error for {rel_path}: {e}");
+        let kind = if self.indexed_paths.insert(rel_path.to_owned()) {
+            lsp_types::FileChangeType::CREATED
+        } else {
+            lsp_types::FileChangeType::CHANGED
+        };
+        self.inner.watched_file_changed(rel_path, kind);
+        let path = RelativePath::new(rel_path);
+        if self.inner.serves(&path) {
+            match std::fs::read_to_string(&abs) {
+                Ok(text) => self.inner.document_changed(&path, &text),
+                Err(e) => {
+                    eprintln!("[tower/lsp-ext] on_file_changed read error for {rel_path}: {e}")
+                }
             }
         }
     }
 
-    /// Called when `event/fileDeleted` is received.
-    ///
-    /// Issues `document_closed` to any open session handling this file's extension.
-    pub fn on_file_deleted(&self, rel_path: &str, _workspace_root: &std::path::Path) {
-        let path = RelativePath::new(rel_path);
-        if !self.inner.serves(&path) {
-            return;
+    pub fn on_file_deleted(&mut self, rel_path: &str) {
+        if self.indexed_paths.remove(rel_path) {
+            self.inner
+                .watched_file_changed(rel_path, lsp_types::FileChangeType::DELETED);
         }
-        self.inner.document_closed(&path);
+        let path = RelativePath::new(rel_path);
+        if self.inner.serves(&path) {
+            self.inner.document_closed(&path);
+        }
     }
 
     /// Resolve a workspace-relative path to an absolute path.

@@ -21,8 +21,7 @@
 //!
 //! `NotifyWatcherAdapter::new` starts a worker thread that reads from the
 //! channel and calls `EventProcessor::process_event`. The thread runs until
-//! the `Sender` half is dropped (when `NotifyWatcherAdapter` is dropped),
-//! at which point the `Receiver` iterator ends and the thread exits cleanly.
+//! the adapter signals shutdown, then releases the native watcher.
 //!
 //! `Drop` joins the worker thread so no threads are leaked after the adapter
 //! is discarded.
@@ -53,10 +52,11 @@ use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use notify::event::{ModifyKind, RenameMode};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind};
 
 use super::RenameCoordinator;
 use super::debounce::debounce_events;
+use super::directory_watches::DirectoryWatches;
 use super::error::WatcherError;
 use super::event_processor::{EventProcessor, WatchEvent};
 use crate::adapters::fs::WorkspacePathExclusion;
@@ -66,6 +66,7 @@ use crate::domain::workspace::ProjectWorkspace;
 use crate::ports::{DocumentSyncPort, ExtensionHostPort, NoOpDocumentSync, StoragePort};
 
 enum WorkerMessage {
+    Shutdown,
     Event(WatchEvent),
     CatchUp(Sender<Result<(), WatcherError>>),
     Barrier(Sender<Result<(), WatcherError>>),
@@ -79,8 +80,7 @@ enum WorkerMessage {
 ///
 /// # Drop behaviour
 ///
-/// Dropping `NotifyWatcherAdapter` sends a shutdown signal (by dropping the
-/// `Sender` half of the event channel) and joins the worker thread.  This
+/// Dropping `NotifyWatcherAdapter` signals shutdown and joins the worker thread.  This
 /// guarantees no leaked threads and no dangling cross-thread references.
 ///
 /// # Example
@@ -111,13 +111,8 @@ enum WorkerMessage {
 /// // Watcher is now running; drop it to shut down cleanly.
 /// ```
 pub struct NotifyWatcherAdapter {
-    /// The `notify` watcher; wrapped in `Option` so `Drop` can explicitly drop
-    /// it before `sender` to deregister the OS watch before closing the channel.
-    watcher: Option<RecommendedWatcher>,
-    /// Sender half of the event channel; wrapped in `Option` so `Drop` can
-    /// explicitly drop it (closing the channel) before joining the worker thread.
     sender: Option<Sender<WorkerMessage>>,
-    /// Worker thread handle; joined in `Drop` after the channel is closed.
+    /// The worker owns the OS watcher and releases its watches on exit.
     worker: Option<thread::JoinHandle<()>>,
     rename_coordinator: Arc<RenameCoordinator>,
     cancelled: Arc<AtomicBool>,
@@ -278,7 +273,7 @@ impl NotifyWatcherAdapter {
         // The callback receives a batch of events; we normalise them to
         // `WatchEvent` values and debounce them before sending on the channel.
         let callback_cancelled = Arc::clone(&cancelled);
-        let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
+        let watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
             if callback_cancelled.load(Ordering::Acquire) {
                 return;
             }
@@ -324,10 +319,7 @@ impl NotifyWatcherAdapter {
         })
         .map_err(WatcherError::NotifyInit)?;
 
-        // Register the root directory for recursive watching.
-        watcher
-            .watch(&root, RecursiveMode::Recursive)
-            .map_err(WatcherError::NotifyWatch)?;
+        let mut watches = DirectoryWatches::start(watcher, root.clone())?;
 
         // Spawn the worker thread that drains the channel.
         let mut processor = EventProcessor::new(root, workspace, index, storage, extension_host)
@@ -361,13 +353,18 @@ impl NotifyWatcherAdapter {
         let worker = thread::Builder::new()
             .name("tower-watcher".to_owned())
             .spawn(move || {
-                // `rx.into_iter()` blocks until the Sender is dropped.
-                for message in rx.into_iter() {
+                for message in rx {
                     if worker_cancelled.load(Ordering::Acquire) { break; }
                     match message {
+                        WorkerMessage::Shutdown => break,
                         WorkerMessage::Event(event) => {
                             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                processor.process_event(event)
+                                let reconcile = watches.update(&event)?;
+                                processor.process_event(event)?;
+                                if reconcile {
+                                    reconcile_workspace(&mut processor)?;
+                                }
+                                Ok::<(), WatcherError>(())
                             }));
                             match result {
                                 Ok(Ok(())) => {}
@@ -387,18 +384,7 @@ impl NotifyWatcherAdapter {
                             }
                         }
                         WorkerMessage::CatchUp(acknowledgement) => {
-                            let result = processor.reconcile_workspace().map(|_| ()).map_err(
-                                |source| match source {
-                                    ScanError::Persistence { source, .. } => {
-                                        WatcherError::Storage(source)
-                                    }
-                                    source => WatcherError::Storage(
-                                        crate::ports::PortError::ReadFailed(format!(
-                                            "catch_up failed: {source}"
-                                        )),
-                                    ),
-                                },
-                            );
+                            let result = reconcile_workspace(&mut processor);
                             let _ = acknowledgement.send(result);
                         }
                         WorkerMessage::Barrier(acknowledgement) => {
@@ -406,13 +392,11 @@ impl NotifyWatcherAdapter {
                         }
                     }
                 }
-                // Channel closed — clean exit.
             })
             .map_err(|e| WatcherError::SpawnFailed(e.to_string()))?;
 
         rename_coordinator.set_watcher_active(true);
         Ok(Self {
-            watcher: Some(watcher),
             sender: Some(tx),
             worker: Some(worker),
             rename_coordinator,
@@ -481,34 +465,16 @@ impl NotifyWatcherAdapter {
 }
 
 impl Drop for NotifyWatcherAdapter {
-    /// Shut down the watcher cleanly on drop.
-    ///
-    /// Shutdown order (critical for correctness):
-    ///
-    /// 1. Drop `watcher` — deregisters the OS watch, preventing new raw events
-    ///    from arriving.
-    /// 2. Drop `sender` — closes the channel, causing the worker thread's
-    ///    `rx.into_iter()` to return `None` and exit its loop.
-    /// 3. Join `worker` — waits for the thread to flush all pending events and
-    ///    exit cleanly.
-    ///
-    /// Note: Rust auto-drops struct fields in declaration order *after* `drop()`
-    /// returns.  We must explicitly take `watcher` and `sender` here so the
-    /// channel is closed *before* we call `join()`.  Without this, `join()` would
-    /// block forever: the worker would be waiting for the channel to close, but
-    /// the channel would only close after `drop()` returned.
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         self.rename_coordinator.set_watcher_active(false);
         self.rename_coordinator.wake_waiters();
 
-        // Step 1: deregister the OS watch so no new raw events arrive.
-        drop(self.watcher.take());
-
-        // Step 2: close the channel — this unblocks the worker thread's iterator.
-        drop(self.sender.take());
-
-        // Step 3: join the worker thread so callers can rely on a quiesced state.
+        // The worker owns the watcher, whose callback holds a sender. Wake it
+        // explicitly so an idle watcher can drop its own subscriptions.
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(WorkerMessage::Shutdown);
+        }
         if let Some(handle) = self.worker.take() {
             // If the thread panicked, log rather than panicking here (panicking
             // inside Drop is UB-adjacent; it aborts the process).
@@ -517,6 +483,18 @@ impl Drop for NotifyWatcherAdapter {
             }
         }
     }
+}
+
+fn reconcile_workspace(processor: &mut EventProcessor) -> Result<(), WatcherError> {
+    processor
+        .reconcile_workspace()
+        .map(|_| ())
+        .map_err(|source| match source {
+            ScanError::Persistence { source, .. } => WatcherError::Storage(source),
+            source => WatcherError::Storage(crate::ports::PortError::ReadFailed(format!(
+                "catch_up failed: {source}"
+            ))),
+        })
 }
 
 // ── Raw event normalisation ───────────────────────────────────────────────────
