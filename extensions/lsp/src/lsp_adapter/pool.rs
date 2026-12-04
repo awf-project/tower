@@ -446,7 +446,7 @@ impl SessionPool {
         };
 
         // Phase 1: look up under lock, evict if dead/idle.
-        {
+        let evicted = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(entry) = sessions.get(&key) {
                 let dead = entry.session.is_dead();
@@ -466,10 +466,11 @@ impl SessionPool {
                         active_operations,
                     });
                 }
-                // Evict dead or idle entry.
-                sessions.remove(&key);
             }
-        }
+            sessions.remove(&key)
+        };
+        // Dropping the last session owner can wait for the OS process to exit.
+        drop(evicted);
         // Phase 2: spawn outside the lock (may block on process I/O).
         let cfg = self
             .lang_index
