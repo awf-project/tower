@@ -29,29 +29,29 @@
 //!
 //! # Lock discipline
 //!
-//! Three independent locks exist, with a strict ordering to prevent deadlocks:
+//! Document synchronization and request handling use the following lock order:
 //!
-//! 1. `self.inner` (`Mutex<Session>`) — guards `child` and `docs`
-//!    (`DocumentTracker`). Held across the `self.writer` write in the doc-sync
+//! 1. `self.docs` (`Mutex<DocumentTracker>`). Held across the `self.writer` write in the doc-sync
 //!    paths to preserve per-document version ordering (two racing `didChange`s
 //!    cannot interleave out of order). Released before any condvar wait.
 //!    `acquire_doc` and `release_doc` (navigation-side doc holds) follow the
-//!    same `inner` → `writer` ordering, so this discipline covers both the
+//!    same `docs` → `writer` ordering, so this discipline covers both the
 //!    watcher and navigation paths.
 //! 2. `self.writer` — serializes stdin writes on a dedicated worker. Callers
 //!    enqueue one complete frame and may use a deadline-aware acknowledgement;
 //!    the reader thread uses the same queue for server-request acks.
 //! 3. `self.state` / `self.responses` (each `Mutex` inside their `Arc`) —
 //!    written by the reader thread, waited on by `check` and `send_request_once`.
-//!    The reader thread never acquires `inner`, so the ordering
-//!    `inner` → `writer` → (`state` | `responses`) is never reversed.
+//!    The reader thread never acquires `docs`, so the ordering
+//!    `docs` → `writer` → (`state` | `responses`) is never reversed.
 //!
-//! `check` acquires `inner` (doc sync), releases it, then waits on `state`.
+//! `check` acquires `docs` (doc sync), releases it, then waits on `state`.
 //! `await_index_settled` waits on `state` only.
 //! The reader thread's handler paths are mutually exclusive and each takes
 //! exactly one lock at a time: the ack path acquires only `writer`; the
 //! notification path acquires only `state`; the response path acquires only
-//! `responses`. The reader thread never acquires `inner`.
+//! `responses`. The reader thread never acquires `docs`.
+//! Child cleanup uses a separate lock and never acquires the document or response locks.
 
 #![forbid(unsafe_code)]
 
@@ -896,7 +896,9 @@ pub struct LspClientAdapter {
     /// The language id sent on `didOpen` (e.g. `"rust"`, `"go"`).
     /// Set at spawn time from the pool's language key; immutable thereafter.
     language_id: String,
-    inner: Mutex<Session>,
+    process: Arc<ServerProcess>,
+    /// Shared by queries and watcher events so both use the same document versions and holds.
+    docs: Mutex<DocumentTracker>,
     /// Shared stdin writer (requests, doc sync, acks from the reader thread).
     writer: Writer,
     /// Diagnostics + readiness, written by the reader thread, waited on by `check`.
@@ -919,12 +921,38 @@ pub struct LspClientAdapter {
     reader_exit: Arc<AtomicU8>,
 }
 
-struct Session {
-    child: Child,
-    /// Single owner of open-document state (open/version/refcount), shared by
-    /// `check`, navigation, and the watcher document-sync path so a document is
-    /// never opened twice.
-    docs: DocumentTracker,
+/// Owns the child from spawn, including failed handshakes and reader exit.
+struct ServerProcess {
+    child: Mutex<Child>,
+}
+
+impl ServerProcess {
+    fn child(&self) -> std::sync::MutexGuard<'_, Child> {
+        self.child.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn stop_and_reap(&self) {
+        let mut child = self.child();
+        let result = child.try_wait().and_then(|status| {
+            if status.is_none() {
+                child.kill()?;
+                child.wait()?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            eprintln!(
+                "[tower/lsp-ext] could not reap language server {}: {error}",
+                child.id()
+            );
+        }
+    }
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        self.stop_and_reap();
+    }
 }
 
 fn classify_spawn_error(error: std::io::Error, executable: &Path, root: &Path) -> LspSessionError {
@@ -1090,7 +1118,7 @@ impl LspClientAdapter {
 
         let exclusions = WorkspacePathExclusion::new(roots.workspace.to_owned())
             .map_err(|_| LspSessionError::Backend(LspOutcomeCode::ServerLaunchFailed))?;
-        let mut child = Command::new(executable)
+        let child = Command::new(executable)
             .args(args)
             .current_dir(roots.project)
             .stdin(Stdio::piped())
@@ -1099,6 +1127,10 @@ impl LspClientAdapter {
             .spawn()
             .map_err(|error| classify_spawn_error(error, executable, roots.project))?;
 
+        let mut process = ServerProcess {
+            child: Mutex::new(child),
+        };
+        let child = process.child.get_mut().unwrap_or_else(|p| p.into_inner());
         let stdin = child.stdin.take().ok_or(LspSessionError::Backend(
             extension_protocol::LspOutcomeCode::ServerLaunchFailed,
         ))?;
@@ -1106,6 +1138,7 @@ impl LspClientAdapter {
             extension_protocol::LspOutcomeCode::ServerLaunchFailed,
         ))?;
 
+        let process = Arc::new(process);
         let writer = Writer::new(Box::new(stdin));
         let state: SharedState =
             Arc::new((Mutex::new(SessionStateInner::default()), Condvar::new()));
@@ -1123,6 +1156,8 @@ impl LspClientAdapter {
         let reader_exit_clone = Arc::clone(&reader_exit);
         let state_clone = Arc::clone(&state);
         let responses_clone = Arc::clone(&responses);
+        // A blocked reader must never keep the child alive after the adapter drops.
+        let reader_process = Arc::downgrade(&process);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
@@ -1145,18 +1180,21 @@ impl LspClientAdapter {
                 dead_flag_clone.store(true, Ordering::Release);
                 state_clone.1.notify_all();
             }
-            let _responses = responses_clone.0.lock().unwrap_or_else(|p| p.into_inner());
-            responses_clone.1.notify_all();
+            {
+                let _responses = responses_clone.0.lock().unwrap_or_else(|p| p.into_inner());
+                responses_clone.1.notify_all();
+            }
+            if let Some(process) = reader_process.upgrade() {
+                process.stop_and_reap();
+            }
         });
 
         let adapter = Self {
             workspace_root: roots.workspace.to_path_buf(),
             extensions,
             language_id,
-            inner: Mutex::new(Session {
-                child,
-                docs: DocumentTracker::new(),
-            }),
+            process,
+            docs: Mutex::new(DocumentTracker::new()),
             writer,
             state,
             responses,
@@ -1236,8 +1274,7 @@ impl LspClientAdapter {
         self.dead_flag.store(true, Ordering::Release);
         self.state.1.notify_all();
         self.responses.1.notify_all();
-        let mut session = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = session.child.kill();
+        self.process.stop_and_reap();
     }
 
     fn uri_for(&self, path: &RelativePath) -> String {
@@ -1387,20 +1424,16 @@ impl LspClientAdapter {
         text: &str,
         deadline: Option<Instant>,
     ) -> Result<bool, LspSessionError> {
-        let mut session = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let (sync, rollback) = session
-            .docs
-            .acquire_with_rollback(uri, &self.language_id, text);
+        let mut docs = self.docs.lock().unwrap_or_else(|p| p.into_inner());
+        let (sync, rollback) = docs.acquire_with_rollback(uri, &self.language_id, text);
         let emitted_sync = sync.is_some();
         if let Some(sync) = sync
             && let Err(error) = write_doc_sync_until(&self.writer, uri, &sync, deadline)
         {
-            session.docs.rollback_acquire(uri, rollback);
+            docs.rollback_acquire(uri, rollback);
             if error.kind() == std::io::ErrorKind::TimedOut {
-                self.dead_flag.store(true, Ordering::Release);
-                self.state.1.notify_all();
-                self.responses.1.notify_all();
-                let _ = session.child.kill();
+                drop(docs);
+                self.terminate_after_write_timeout();
             }
             return Err(if error.kind() == std::io::ErrorKind::TimedOut {
                 LspSessionError::Backend(extension_protocol::LspOutcomeCode::ServerTimeout)
@@ -1414,15 +1447,15 @@ impl LspClientAdapter {
     /// Release a scoped hold on `uri`, emitting `didClose` if it was the last
     /// reference. Best-effort: a write failure here must not mask a query result.
     fn release_doc(&self, uri: &str) {
-        let mut session = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(sync) = session.docs.release(uri) {
+        let mut docs = self.docs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(sync) = docs.release(uri) {
             let _ = write_doc_sync(&self.writer, uri, &sync);
         }
     }
 
     /// Send an LSP request and block until its response (or [`REQUEST_BUDGET`]).
     ///
-    /// The `inner` lock is NOT held while awaiting the response condvar — same
+    /// The `docs` lock is NOT held while awaiting the response condvar — same
     /// lock discipline as `check`.
     ///
     /// A [`ContentModified`](CONTENT_MODIFIED) error (the document changed while
@@ -1488,7 +1521,6 @@ impl LspClientAdapter {
         }
         let _pending = PendingRequest::new(&self.responses, id);
         let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        // The request does not touch `docs`, so we write directly without holding `inner`.
         self.write_until(&request, deadline).map_err(|error| {
             if error.kind() == std::io::ErrorKind::TimedOut {
                 LspSessionError::Backend(extension_protocol::LspOutcomeCode::ServerTimeout)
@@ -1983,8 +2015,8 @@ impl DocumentSyncPort for LspClientAdapter {
     /// Watcher Create: take a resident hold (`didOpen`) on the document.
     fn document_opened(&self, path: &RelativePath, text: &str) {
         let uri = self.uri_for(path);
-        let mut session = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(sync) = session.docs.acquire(&uri, &self.language_id, text) {
+        let mut docs = self.docs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(sync) = docs.acquire(&uri, &self.language_id, text) {
             let _ = write_doc_sync(&self.writer, &uri, &sync);
         }
     }
@@ -1993,11 +2025,11 @@ impl DocumentSyncPort for LspClientAdapter {
     /// first if a Create was missed (e.g. a file present at startup scan).
     fn document_changed(&self, path: &RelativePath, text: &str) {
         let uri = self.uri_for(path);
-        let mut session = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let sync = if session.docs.is_open(&uri) {
-            session.docs.sync(&uri, text)
+        let mut docs = self.docs.lock().unwrap_or_else(|p| p.into_inner());
+        let sync = if docs.is_open(&uri) {
+            docs.sync(&uri, text)
         } else {
-            session.docs.acquire(&uri, &self.language_id, text)
+            docs.acquire(&uri, &self.language_id, text)
         };
         if let Some(sync) = sync {
             let _ = write_doc_sync(&self.writer, &uri, &sync);
@@ -2007,8 +2039,8 @@ impl DocumentSyncPort for LspClientAdapter {
     /// Watcher Delete: release the resident hold (`didClose` if last).
     fn document_closed(&self, path: &RelativePath) {
         let uri = self.uri_for(path);
-        let mut session = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(sync) = session.docs.release(&uri) {
+        let mut docs = self.docs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(sync) = docs.release(&uri) {
             let _ = write_doc_sync(&self.writer, &uri, &sync);
         }
     }
@@ -2048,17 +2080,6 @@ fn initialize_params(process_id: u32, root_uri: &str) -> Value {
 impl CodeIntelligencePort for LspClientAdapter {
     fn check(&self, path: &RelativePath, text: &str) -> Result<Vec<Diagnostic>, CodeIntelError> {
         pool::PooledSession::check_lsp(self, path, text).map_err(session_to_code_intel_error)
-    }
-}
-
-impl Drop for LspClientAdapter {
-    fn drop(&mut self) {
-        // `get_mut` returns `Result<&mut Session, PoisonError<…>>` — both
-        // arms give us a `&mut Session`, so we can call `kill()` without
-        // acquiring the lock a second time (exclusive access guaranteed in Drop).
-        let session = self.inner.get_mut().unwrap_or_else(|p| p.into_inner());
-        // Ignore kill errors: the process may already have exited (e.g. crash).
-        let _ = session.child.kill();
     }
 }
 
@@ -2136,11 +2157,11 @@ impl pool::PooledSession for LspClientAdapter {
         let push_waiter = (diagnostics == DiagnosticsCapability::Push)
             .then(|| register_push_waiter(&self.state, &uri).1);
         let emitted_sync = {
-            let mut session = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let sync = if session.docs.is_open(&uri) {
-                session.docs.sync(&uri, text)
+            let mut docs = self.docs.lock().unwrap_or_else(|p| p.into_inner());
+            let sync = if docs.is_open(&uri) {
+                docs.sync(&uri, text)
             } else {
-                session.docs.acquire(&uri, &self.language_id, text)
+                docs.acquire(&uri, &self.language_id, text)
             };
             let emitted_sync = sync.is_some();
             if let Some(sync) = sync
@@ -2364,8 +2385,7 @@ impl pool::PooledSession for LspClientAdapter {
     /// exactly what an external kill triggers (spec 14d AC4).
     #[cfg(any(test, feature = "testing"))]
     fn kill_for_test(&self) {
-        let mut session = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = session.child.kill();
+        let _ = self.process.child().kill();
     }
 }
 
@@ -2981,10 +3001,10 @@ mod tests {
         BROKEN_PIPE_EXIT_WAIT, DIAGNOSTIC_PUBLICATION_HISTORY, DiagnosticsCapability,
         DiagnosticsEvent, LspClientAdapter, LspSessionError, ProviderCapability, RawLocation,
         RawWorkspaceEdit, ReaderExit, RenameCapability, RenameNavigationError, ResponseCache,
-        SemanticCapabilities, Session, SharedState, UriAccessPolicy, UriClassification, Writer,
-        build_dispatcher, classify_reader_error, current_generation, decode, initialize_params,
-        mark_ready, parse_publish_diagnostics, path_to_uri, progress_kind, record_diagnostics,
-        server_status_is_quiescent, wait_for_settled, workspace_locations,
+        SemanticCapabilities, ServerProcess, SharedState, UriAccessPolicy, UriClassification,
+        Writer, build_dispatcher, classify_reader_error, current_generation, decode,
+        initialize_params, mark_ready, parse_publish_diagnostics, path_to_uri, progress_kind,
+        record_diagnostics, server_status_is_quiescent, wait_for_settled, workspace_locations,
     };
     use crate::lsp_adapter::documents::DocumentTracker;
     use crate::lsp_adapter::pool::PooledSession;
@@ -2996,6 +3016,63 @@ mod tests {
     };
 
     const TEST_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+    #[cfg(target_os = "linux")]
+    fn assert_child_reaped(pid: u32) {
+        let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while proc.try_exists().unwrap() {
+            assert!(Instant::now() < deadline, "child {pid} was not reaped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_a_live_session_reaps_its_child() {
+        let (adapter, _, _) = test_adapter();
+        let pid = adapter.process.child().id();
+        drop(adapter);
+        assert_child_reaped(pid);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_handshake_reaps_its_child() {
+        let workspace = tempfile::tempdir().unwrap();
+        let result = LspClientAdapter::spawn(
+            "/bin/sh",
+            &["-c".into(), "echo $$ > server.pid; exit 1".into()],
+            vec!["rs".into()],
+            "rust".into(),
+            workspace.path().to_owned(),
+            None,
+            Some(Duration::from_secs(2)),
+        );
+        assert!(result.is_err());
+        let pid = std::fs::read_to_string(workspace.path().join("server.pid")).unwrap();
+        assert_child_reaped(pid.trim().parse().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn crashed_server_is_reaped_while_session_is_retained() {
+        let workspace = tempfile::tempdir().unwrap();
+        let adapter = LspClientAdapter::spawn(
+            fixture_lsp_server::binary_path().to_str().unwrap(),
+            &["server_crashed".into()],
+            vec!["rs".into()],
+            "rust".into(),
+            workspace.path().to_owned(),
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+        let pid = adapter.process.child().id();
+        adapter.document_opened(&RelativePath::new("main.rs"), "fn main() {}");
+        assert_child_reaped(pid);
+        assert!(adapter.is_dead());
+    }
 
     #[test]
     fn initialize_advertises_pull_diagnostics_and_dynamic_file_watches() {
@@ -3347,9 +3424,8 @@ mod tests {
     }
 
     fn test_adapter() -> (LspClientAdapter, SharedSink, ResponseCache) {
-        let child = Command::new("sh")
-            .arg("-c")
-            .arg("sleep 60")
+        let child = Command::new("sleep")
+            .arg("60")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -3362,10 +3438,10 @@ mod tests {
             workspace_root: std::path::PathBuf::from("/workspace"),
             extensions: vec!["rs".to_owned()],
             language_id: "rust".to_owned(),
-            inner: Mutex::new(Session {
-                child,
-                docs: DocumentTracker::new(),
+            process: Arc::new(ServerProcess {
+                child: Mutex::new(child),
             }),
+            docs: Mutex::new(DocumentTracker::new()),
             writer,
             state: new_state(),
             responses: Arc::clone(&responses),
@@ -3958,10 +4034,9 @@ mod tests {
         let uri = adapter.uri_for(&RelativePath::new("src/main.rs"));
         assert!(
             !adapter
-                .inner
+                .docs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .docs
                 .is_open(&uri),
             "a failed didOpen must not retain a document hold"
         );
@@ -4293,10 +4368,9 @@ mod tests {
         let (mut push_adapter, push_sink, _push_responses) = test_adapter();
         push_adapter.operation_timeout = Some(Duration::from_millis(250));
         push_adapter
-            .inner
+            .docs
             .lock()
             .unwrap()
-            .docs
             .acquire(uri, "rust", "fn old() {}");
         let push_writer = BlockingWriter::new(push_sink.clone());
         push_adapter.writer = push_writer.writer();
@@ -4333,10 +4407,9 @@ mod tests {
         pull_adapter.operation_timeout = Some(Duration::from_millis(250));
         enable_pull_diagnostics(&pull_adapter);
         pull_adapter
-            .inner
+            .docs
             .lock()
             .unwrap()
-            .docs
             .acquire(uri, "rust", "fn old() {}");
         let pull_writer = BlockingWriter::new(pull_sink.clone());
         pull_adapter.writer = pull_writer.writer();
@@ -4392,16 +4465,7 @@ mod tests {
             PooledSession::check_lsp(&adapter, &path, "fn first() {}"),
             Err(LspSessionError::Backend(LspOutcomeCode::ServerTimeout))
         );
-        assert!(
-            adapter
-                .inner
-                .lock()
-                .unwrap()
-                .child
-                .try_wait()
-                .unwrap()
-                .is_none()
-        );
+        assert!(adapter.process.child().try_wait().unwrap().is_none());
 
         adapter.operation_timeout = Some(Duration::from_millis(250));
         complete_response(responses, full_diagnostic_response(2, "session survived"));
@@ -4412,16 +4476,7 @@ mod tests {
             method_count(&written_messages(&sink), "textDocument/diagnostic"),
             2
         );
-        assert!(
-            adapter
-                .inner
-                .lock()
-                .unwrap()
-                .child
-                .try_wait()
-                .unwrap()
-                .is_none()
-        );
+        assert!(adapter.process.child().try_wait().unwrap().is_none());
     }
 
     #[test]
@@ -4527,6 +4582,8 @@ mod tests {
     #[test]
     fn diagnostics_blocked_pull_write_timeout_terminates_the_session() {
         let (mut adapter, sink, responses) = test_adapter();
+        #[cfg(target_os = "linux")]
+        let pid = adapter.process.child().id();
         enable_pull_diagnostics(&adapter);
         // Open first: the blocked operation must be the pull request, not didOpen.
         adapter
@@ -4576,6 +4633,8 @@ mod tests {
             1
         );
         assert!(adapter.dead_flag.load(Ordering::Acquire));
+        #[cfg(target_os = "linux")]
+        assert_child_reaped(pid);
     }
 
     #[test]
@@ -4877,10 +4936,9 @@ mod tests {
         let uri = adapter.uri_for(&path);
         assert!(
             !adapter
-                .inner
+                .docs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .docs
                 .is_open(&uri)
         );
         assert_eq!(
@@ -5591,12 +5649,7 @@ mod tests {
         let path = RelativePath::new("src/main.rs");
         let uri = "file:///workspace/src/main.rs";
         let text = "fn main() {}";
-        adapter
-            .inner
-            .lock()
-            .unwrap()
-            .docs
-            .acquire(uri, "rust", text);
+        adapter.docs.lock().unwrap().acquire(uri, "rust", text);
         record_diagnostics(&adapter.state, uri.to_owned(), vec![diag("cached")]);
         mark_ready(&adapter.state);
 
@@ -5614,12 +5667,7 @@ mod tests {
         let path = RelativePath::new("src/main.rs");
         let uri = "file:///workspace/src/main.rs";
         let text = "fn main() {}";
-        adapter
-            .inner
-            .lock()
-            .unwrap()
-            .docs
-            .acquire(uri, "rust", text);
+        adapter.docs.lock().unwrap().acquire(uri, "rust", text);
         record_diagnostics(&adapter.state, uri.to_owned(), Vec::new());
         mark_ready(&adapter.state);
 
