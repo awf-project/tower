@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    branches: [main]
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -11,36 +13,37 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  quality:
-    name: fmt + clippy + test + deny
+  fmt:
+    name: Format
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          cache: false
+      - run: cargo fmt --all --check
 
-      # Toolchain channel, components, and targets are pinned by rust-toolchain.toml (spec U2).
-      - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Cache build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+  test:
+    name: Workspace tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      - name: Build native binaries for integration tests
+        run: cargo build --workspace --bins
+      - run: cargo test --workspace
 
-      # Quality gate, run in the order mandated by spec U3.
-      #
-      # Since the extension-system migration (spec 20) the engine is a single
-      # static binary with out-of-process *native* sidecar extensions. There is
-      # no WASM build step and no WASI SDK. Build workspace binaries explicitly
-      # before tests so host integration tests can spawn sidecars from
-      # target/debug/.
-      - name: Format check
-        run: cargo fmt --all --check
-
-      - name: Clippy (warnings are errors — spec UN1)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Test
-        run: |
-          cargo build --workspace --bins
-          cargo test --workspace
-
-      - name: License & advisory policy
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+  deny:
+    name: Licenses and advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2

@@ -85,15 +85,15 @@ semantic-index-durability-real-disk: ## Run the ignored semantic-index durabilit
 	cargo test -p semantic_context_extension --test semantic_index_benchmark --release -- --ignored --exact semantic_index_durability_on_real_disk --nocapture
 
 ##@ Code quality
-quality: fmt-check clippy test deny ## Full quality gate, same sequence as CI
+quality: fmt-check clippy test deny ## Run all CI quality checks locally
 
 fmt: ## Format the workspace
 	cargo fmt --all
 
-fmt-check: ## Check formatting (CI step 1)
+fmt-check: ## Check formatting
 	cargo fmt --all --check
 
-clippy: ## Lint, warnings as errors (CI step 2)
+clippy: ## Lint, warnings as errors
 	cargo clippy --workspace --all-targets -- -D warnings
 
 deny: ## License & advisory policy
