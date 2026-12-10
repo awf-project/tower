@@ -103,6 +103,9 @@ you relied on a previous implicit limit.
 
 Secrets and generated output should be excluded in `.towerignore` before exposing a workspace to an
 agent. If `.towerignore` is missing, Tower warns and indexes all non-hidden files except `.git/`.
+To follow the repository's `.gitignore` instead, set `[index] gitignore_fallback = true` in
+`.tower/config.toml`, or in the user-level file to make it the default everywhere; a `.towerignore`
+still wins when both exist.
 
 ### Connect an MCP Client
 

@@ -539,6 +539,34 @@ pub struct RawDependenciesConfig {
     pub max_total_bytes: u64,
 }
 
+/// `[index]` section — what the workspace walk reads.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexConfig {
+    /// Read `.gitignore` when the workspace root has no `.towerignore`.
+    ///
+    /// Off by default: an existing workspace keeps indexing exactly what it does
+    /// today. Set it to stop indexing the `target/`, `vendor/` and `build/` that
+    /// the repository's own `.gitignore` already excludes. A `.towerignore` still
+    /// wins, so turn this on only in workspaces that have none.
+    #[serde(default)]
+    pub gitignore_fallback: bool,
+}
+
+/// The `[index]` settings that apply to `workspace_root`, user-level file first.
+///
+/// Parses the effective document without the validation and extension discovery
+/// of [`load`], because the path policy asks for it once per scan and per tool
+/// call. A workspace that does not opt in reads the default.
+pub fn index_config(workspace_root: &Path) -> IndexConfig {
+    let Ok(Some((contents, _))) = effective_source(workspace_root) else {
+        return IndexConfig::default();
+    };
+    toml::from_str::<TowerConfig>(&contents)
+        .map(|config| config.index)
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawDependencyRoot {
@@ -591,6 +619,11 @@ pub struct TowerConfig {
     pub daemon: DaemonConfig,
     pub projects: ProjectsConfig,
     pub dependencies: DependenciesConfig,
+    /// `[index]` section — what the workspace walk reads.
+    ///
+    /// Absent → `IndexConfig::default()` (a `.towerignore` is the only ignore
+    /// source, as before).
+    pub index: IndexConfig,
 }
 
 #[derive(Deserialize)]
@@ -618,6 +651,8 @@ struct RawTowerConfig {
     projects: Option<toml::Value>,
     #[serde(default)]
     dependencies: RawDependenciesConfig,
+    #[serde(default)]
+    index: IndexConfig,
 }
 
 impl<'de> Deserialize<'de> for TowerConfig {
@@ -641,6 +676,7 @@ impl<'de> Deserialize<'de> for TowerConfig {
             daemon: raw.daemon,
             projects: ProjectsConfig::default(),
             dependencies: DependenciesConfig::default(),
+            index: raw.index,
         })
     }
 }
@@ -2365,6 +2401,12 @@ fn validate_extension_configuration(config: &ExtensionConfig) -> Result<(), Conf
 pub const DEFAULT_CONFIG: &str = "\
 # Tower local project configuration.
 #
+# [index] configures the workspace walk. Set gitignore_fallback = true to follow
+# the repository's .gitignore when the root has no .towerignore (off by default;
+# a .towerignore always wins).
+# [index]
+# gitignore_fallback = true
+#
 # [extensions] configures native out-of-process sidecars by manifest name.
 # Add names to `disabled` to prevent those sidecars from being spawned.
 [extensions]
@@ -3011,6 +3053,23 @@ mod tests {
     }
 
     #[test]
+    fn index_fallback_survives_the_merge_from_the_user_file() {
+        let workspace = tempdir().unwrap();
+        write_config(workspace.path(), "[extensions]\ndisabled = [\"ast\"]\n");
+        let user = workspace.path().join("user.toml");
+        fs::write(&user, "[index]\ngitignore_fallback = true\n").unwrap();
+
+        let (merged, _) = effective_source_with_user(workspace.path(), Some(&user))
+            .unwrap()
+            .unwrap();
+        let config: TowerConfig = toml::from_str(&merged).unwrap();
+        assert!(
+            config.index.gitignore_fallback,
+            "a machine-wide default reaches the walk, not only a workspace setting"
+        );
+    }
+
+    #[test]
     fn user_configuration_stands_alone_when_the_workspace_has_none() {
         let workspace = tempdir().unwrap();
         let user = workspace.path().join("user.toml");
@@ -3051,6 +3110,23 @@ mod tests {
             ConfigError::Parse { path, .. } => assert_eq!(path, user),
             other => panic!("unexpected error: {other}"),
         }
+    }
+
+    #[test]
+    fn index_gitignore_fallback_is_off_by_default_and_parses_when_set() {
+        let fixture = tempdir().unwrap();
+        let workspace = fixture.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+
+        let absent = load(&workspace).expect("an absent [index] section must load");
+        assert!(
+            !absent.index.gitignore_fallback,
+            "the .gitignore fallback must stay off until a workspace asks for it"
+        );
+
+        write_config(&workspace, "[index]\ngitignore_fallback = true\n");
+        let enabled = load(&workspace).expect("an explicit [index] section must load");
+        assert!(enabled.index.gitignore_fallback);
     }
 
     #[test]
