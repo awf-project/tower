@@ -532,7 +532,7 @@ fn semantic_public_results_and_logs_do_not_expose_confidential_inputs() {
     );
     assert_eq!(provider_error["code"], "provider_invalid_response");
     let json_rpc_error = harness.malformed_call_frame(json!({"name":7,"arguments":{}}));
-    assert_eq!(json_rpc_error["error"]["code"], -32601, "{json_rpc_error}");
+    assert_eq!(json_rpc_error["error"]["code"], -32602, "{json_rpc_error}");
     assert!(json_rpc_error["result"].is_null());
     let daemon_stderr = harness.stderr();
     let rendered = format!(
