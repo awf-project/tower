@@ -1,5 +1,10 @@
 //! Local project configuration: `<workspace>/.tower/config.toml`.
 //!
+//! A user-level file is read first, so a default set once applies to every
+//! workspace: `$XDG_CONFIG_HOME/tower/config.toml`, else
+//! `~/.config/tower/config.toml`. A key set in both files takes the workspace
+//! value; tables merge key by key, deeper settings included.
+//!
 //! Infrastructure concern (reads `std::fs`, parses `toml`). Lives in `adapters/`;
 //! the domain never imports it. First feature: disabling extensions by manifest name.
 //! Second feature (spec 13a): `[formatter.tools.<id>]` for external formatters.
@@ -21,6 +26,8 @@ pub use lsp::{LspConfig, LspServerConfig, parse_lsp_config};
 pub use shell::{AllowedCommand, ShellConfig, ShellConfigurationReason};
 
 use std::collections::BTreeMap;
+use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -865,6 +872,12 @@ pub enum ConfigError {
         path: PathBuf,
         source: toml::de::Error,
     },
+    /// The user-level and workspace files could not be merged back into a
+    /// document.
+    Merge {
+        path: PathBuf,
+        source: toml::ser::Error,
+    },
     InvalidDaemonDeadline {
         field: &'static str,
         value: u64,
@@ -943,6 +956,9 @@ impl std::fmt::Display for ConfigError {
             }
             ConfigError::Parse { path, source } => {
                 write!(f, "invalid config {}: {source}", path.display())
+            }
+            ConfigError::Merge { path, source } => {
+                write!(f, "cannot merge config into {}: {source}", path.display())
             }
             ConfigError::InvalidDaemonDeadline { field, value } => {
                 write!(f, "invalid daemon deadline {field}: {value}")
@@ -1030,12 +1046,134 @@ impl std::fmt::Display for ConfigError {
     }
 }
 
-/// Load `<workspace_root>/.tower/config.toml`.
+/// Load the configuration that applies to `workspace_root`: the user-level
+/// file first, then `<workspace_root>/.tower/config.toml` over it.
 ///
-/// Missing file → `Ok(TowerConfig::default())`. Present but unreadable or
+/// No file at all → `Ok(TowerConfig::default())`. A file that is unreadable or
 /// invalid → `Err`.
 pub fn load(workspace_root: &Path) -> Result<TowerConfig, ConfigError> {
     load_with_path_canonicalizer(workspace_root, |path| fs::canonicalize(path))
+}
+
+/// Path of the user-level configuration, read before the workspace one:
+/// `$XDG_CONFIG_HOME/tower/config.toml`, else `~/.config/tower/config.toml`.
+/// `None` when neither variable names a directory.
+pub fn user_config_path() -> Option<PathBuf> {
+    user_config_path_from(env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME"))
+}
+
+fn user_config_path_from(
+    xdg_config_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
+    let base = match non_empty(xdg_config_home) {
+        Some(directory) => PathBuf::from(directory),
+        None => PathBuf::from(non_empty(home)?).join(".config"),
+    };
+    Some(base.join("tower").join("config.toml"))
+}
+
+fn non_empty(value: Option<OsString>) -> Option<OsString> {
+    value.filter(|value| !value.is_empty())
+}
+
+/// TOML has no null value, but `agent_memory.provider.timeout_ms` has a
+/// stricter public error contract than a generic syntax failure. Checked on
+/// each file, so the message names the value even when a second file merges in.
+fn reject_null_agent_memory_timeout(contents: &str) -> Result<(), ConfigError> {
+    if agent_memory_provider_timeout_is_null(contents) {
+        return Err(invalid_agent_memory(
+            "agent_memory.provider.timeout_ms",
+            AgentMemoryConfigurationReason::InvalidProviderTimeout,
+        ));
+    }
+    Ok(())
+}
+
+/// The configuration text that applies to `workspace_root`, with the path to
+/// name in an error. `None` when no file exists.
+fn effective_source(workspace_root: &Path) -> Result<Option<(String, PathBuf)>, ConfigError> {
+    effective_source_with_user(workspace_root, user_config_path().as_deref())
+}
+
+fn effective_source_with_user(
+    workspace_root: &Path,
+    user_path: Option<&Path>,
+) -> Result<Option<(String, PathBuf)>, ConfigError> {
+    let workspace_path = workspace_root.join(".tower").join("config.toml");
+    let workspace = read_optional(&workspace_path)?;
+    let user = match user_path {
+        Some(path) => read_optional(path)?,
+        None => None,
+    };
+    for contents in [user.as_deref(), workspace.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        reject_null_agent_memory_timeout(contents)?;
+    }
+    match (user, workspace) {
+        (None, None) => Ok(None),
+        (None, Some(workspace)) => Ok(Some((workspace, workspace_path))),
+        (Some(user), None) => Ok(Some((
+            user,
+            user_path.map_or(workspace_path, Path::to_path_buf),
+        ))),
+        (Some(user), Some(workspace)) => {
+            let merged = merge_documents(&user, &workspace, user_path, &workspace_path)?;
+            Ok(Some((merged, workspace_path)))
+        }
+    }
+}
+
+fn read_optional(path: &Path) -> Result<Option<String>, ConfigError> {
+    match fs::read_to_string(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Renders `workspace` over `user`: a key in both keeps the workspace value, a
+/// table in both merges its entries.
+fn merge_documents(
+    user: &str,
+    workspace: &str,
+    user_path: Option<&Path>,
+    workspace_path: &Path,
+) -> Result<String, ConfigError> {
+    let user = toml::from_str::<toml::Value>(user).map_err(|source| ConfigError::Parse {
+        path: user_path.unwrap_or(workspace_path).to_path_buf(),
+        source,
+    })?;
+    let workspace =
+        toml::from_str::<toml::Value>(workspace).map_err(|source| ConfigError::Parse {
+            path: workspace_path.to_path_buf(),
+            source,
+        })?;
+    toml::to_string(&overlay(user, workspace)).map_err(|source| ConfigError::Merge {
+        path: workspace_path.to_path_buf(),
+        source,
+    })
+}
+
+fn overlay(base: toml::Value, over: toml::Value) -> toml::Value {
+    match (base, over) {
+        (toml::Value::Table(mut base), toml::Value::Table(over)) => {
+            for (key, value) in over {
+                let merged = match base.remove(&key) {
+                    Some(existing) => overlay(existing, value),
+                    None => value,
+                };
+                base.insert(key, merged);
+            }
+            toml::Value::Table(base)
+        }
+        (_, over) => over,
+    }
 }
 
 /// Loads configuration with its external path-resolution boundary supplied by
@@ -1046,24 +1184,12 @@ fn load_with_path_canonicalizer(
     workspace_root: &Path,
     canonicalize_path: impl Fn(&Path) -> io::Result<PathBuf>,
 ) -> Result<TowerConfig, ConfigError> {
-    let path = workspace_root.join(".tower").join("config.toml");
-    let contents = match fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {
-            return Ok(TowerConfig::default());
-        }
-        Err(source) => return Err(ConfigError::Io { path, source }),
+    let (contents, path) = match effective_source(workspace_root)? {
+        Some(found) => found,
+        None => return Ok(TowerConfig::default()),
     };
 
-    // TOML has no null value, but this field has a stricter public error
-    // contract than a generic syntax failure. Classify the assignment before
-    // parsing while accepting TOML-equivalent quoted keys and comments.
-    if agent_memory_provider_timeout_is_null(&contents) {
-        return Err(invalid_agent_memory(
-            "agent_memory.provider.timeout_ms",
-            AgentMemoryConfigurationReason::InvalidProviderTimeout,
-        ));
-    }
+    reject_null_agent_memory_timeout(&contents)?;
 
     let raw: toml::Value = toml::from_str(&contents).map_err(|source| {
         shell_parse_error(&contents, &source).unwrap_or_else(|| ConfigError::Parse {
@@ -2837,6 +2963,94 @@ mod tests {
             .iter()
             .map(|root| root.id.clone())
             .collect()
+    }
+
+    #[test]
+    fn user_config_path_follows_xdg_then_home() {
+        let xdg = user_config_path_from(Some("/etc/xdg".into()), Some("/home/me".into()));
+        assert_eq!(xdg, Some(PathBuf::from("/etc/xdg/tower/config.toml")));
+        let home = user_config_path_from(None, Some("/home/me".into()));
+        assert_eq!(
+            home,
+            Some(PathBuf::from("/home/me/.config/tower/config.toml"))
+        );
+        let empty_xdg = user_config_path_from(Some("".into()), Some("/home/me".into()));
+        assert_eq!(
+            empty_xdg,
+            Some(PathBuf::from("/home/me/.config/tower/config.toml"))
+        );
+        assert_eq!(user_config_path_from(None, None), None);
+    }
+
+    #[test]
+    fn user_configuration_merges_under_the_workspace_one() {
+        let workspace = tempdir().unwrap();
+        write_config(workspace.path(), "[daemon]\nconnection_timeout_secs = 7\n");
+        let user = workspace.path().join("user.toml");
+        fs::write(
+            &user,
+            "[daemon]\nidle_timeout_secs = 5\nconnection_timeout_secs = 99\n",
+        )
+        .unwrap();
+
+        let (merged, path) = effective_source_with_user(workspace.path(), Some(&user))
+            .unwrap()
+            .unwrap();
+        assert_eq!(path, workspace.path().join(".tower").join("config.toml"));
+
+        let config: TowerConfig = toml::from_str(&merged).unwrap();
+        assert_eq!(
+            config.daemon.idle_timeout_secs, 5,
+            "only the user file sets it"
+        );
+        assert_eq!(
+            config.daemon.connection_timeout_secs,
+            Some(7),
+            "the workspace file wins the conflict"
+        );
+    }
+
+    #[test]
+    fn user_configuration_stands_alone_when_the_workspace_has_none() {
+        let workspace = tempdir().unwrap();
+        let user = workspace.path().join("user.toml");
+        fs::write(&user, "[daemon]\nidle_timeout_secs = 5\n").unwrap();
+
+        let (merged, path) = effective_source_with_user(workspace.path(), Some(&user))
+            .unwrap()
+            .unwrap();
+        assert_eq!(path, user);
+        let config: TowerConfig = toml::from_str(&merged).unwrap();
+        assert_eq!(config.daemon.idle_timeout_secs, 5);
+    }
+
+    #[test]
+    fn user_configuration_unknown_key_is_still_rejected() {
+        let workspace = tempdir().unwrap();
+        write_config(workspace.path(), "[daemon]\nidle_timeout_secs = 5\n");
+        let user = workspace.path().join("user.toml");
+        fs::write(&user, "[daemon]\nbogus_key = 1\n").unwrap();
+
+        let (merged, _) = effective_source_with_user(workspace.path(), Some(&user))
+            .unwrap()
+            .unwrap();
+        assert!(
+            toml::from_str::<TowerConfig>(&merged).is_err(),
+            "an unknown key from the user file still fails the load"
+        );
+    }
+
+    #[test]
+    fn user_configuration_parse_error_names_the_user_file() {
+        let workspace = tempdir().unwrap();
+        let user = workspace.path().join("user.toml");
+        fs::write(&user, "[daemon\n").unwrap();
+
+        let error = effective_source_with_user(workspace.path(), Some(&user)).unwrap_err();
+        match error {
+            ConfigError::Parse { path, .. } => assert_eq!(path, user),
+            other => panic!("unexpected error: {other}"),
+        }
     }
 
     #[test]
