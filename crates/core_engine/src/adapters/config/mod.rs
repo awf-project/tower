@@ -1057,7 +1057,10 @@ pub fn load(workspace_root: &Path) -> Result<TowerConfig, ConfigError> {
 
 /// [`load`] with the user-level path supplied by the caller. `None` reads no
 /// user file, so a test never observes the developer's own configuration.
-fn load_with_user(
+///
+/// Tests in other crates and integration tests call this with `None`; the
+/// merged result is the same as `load` when both files are named explicitly.
+pub fn load_with_user(
     workspace_root: &Path,
     user_path: Option<&Path>,
 ) -> Result<TowerConfig, ConfigError> {
@@ -3122,6 +3125,25 @@ mod tests {
             }
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_user_file_can_configure_a_language_server() {
+        let workspace = tempdir().unwrap();
+        let user = workspace.path().join("user.toml");
+        fs::write(
+            &user,
+            "[lsp.rust]\ncommand = \"rust-analyzer\"\nextensions = [\"rs\"]\n",
+        )
+        .unwrap();
+        write_config(workspace.path(), "[daemon]\nidle_timeout_secs = 5\n");
+
+        let config = load_with_user(workspace.path(), Some(&user))
+            .expect("a user-level [lsp] table merged with a valid workspace file loads");
+        assert!(
+            config.lsp.servers.contains_key("rust"),
+            "the host serializes this map into the LSP initialize payload"
+        );
     }
 
     #[test]

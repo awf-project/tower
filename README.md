@@ -96,6 +96,11 @@ A workspace configuration is not the only source. Tower also reads a user-level 
 key present in both files takes the workspace value, and tables merge key by key. Unknown keys are
 rejected in either file, and the error names the file that holds the key.
 
+Some checks run only after the two files are merged: a dependency root outside the workspace, or
+the LSP supervision margin. When one of them fails, the error names the workspace file, because the
+merged value has no single owner. Relative `[[dependencies.roots]]` paths resolve against the
+workspace root, including when the user-level file sets them.
+
 Tower does not impose a finite duration limit on operations by default. Configure an explicit
 positive timeout when a bounded operation is required; shutdown, cancellation, crash detection,
 and child-process cleanup safeguards remain bounded independently. See
