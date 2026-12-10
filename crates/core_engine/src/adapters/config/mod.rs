@@ -1052,7 +1052,16 @@ impl std::fmt::Display for ConfigError {
 /// No file at all → `Ok(TowerConfig::default())`. A file that is unreadable or
 /// invalid → `Err`.
 pub fn load(workspace_root: &Path) -> Result<TowerConfig, ConfigError> {
-    load_with_path_canonicalizer(workspace_root, |path| fs::canonicalize(path))
+    load_with_user(workspace_root, user_config_path().as_deref())
+}
+
+/// [`load`] with the user-level path supplied by the caller. `None` reads no
+/// user file, so a test never observes the developer's own configuration.
+fn load_with_user(
+    workspace_root: &Path,
+    user_path: Option<&Path>,
+) -> Result<TowerConfig, ConfigError> {
+    load_with_path_canonicalizer(workspace_root, user_path, |path| fs::canonicalize(path))
 }
 
 /// Path of the user-level configuration, read before the workspace one:
@@ -1066,7 +1075,12 @@ fn user_config_path_from(
     xdg_config_home: Option<OsString>,
     home: Option<OsString>,
 ) -> Option<PathBuf> {
-    let base = match non_empty(xdg_config_home) {
+    // The XDG Base Directory Specification ignores a relative XDG_CONFIG_HOME:
+    // resolving it against the launch directory would make the file location
+    // depend on where tower happened to start.
+    let xdg_config_home =
+        non_empty(xdg_config_home).filter(|directory| Path::new(directory).is_absolute());
+    let base = match xdg_config_home {
         Some(directory) => PathBuf::from(directory),
         None => PathBuf::from(non_empty(home)?).join(".config"),
     };
@@ -1092,10 +1106,6 @@ fn reject_null_agent_memory_timeout(contents: &str) -> Result<(), ConfigError> {
 
 /// The configuration text that applies to `workspace_root`, with the path to
 /// name in an error. `None` when no file exists.
-fn effective_source(workspace_root: &Path) -> Result<Option<(String, PathBuf)>, ConfigError> {
-    effective_source_with_user(workspace_root, user_config_path().as_deref())
-}
-
 fn effective_source_with_user(
     workspace_root: &Path,
     user_path: Option<&Path>,
@@ -1106,11 +1116,13 @@ fn effective_source_with_user(
         Some(path) => read_optional(path)?,
         None => None,
     };
-    for contents in [user.as_deref(), workspace.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        reject_null_agent_memory_timeout(contents)?;
+    // Check each source before the merge: an overridden user array is discarded
+    // by the merge, and an error must still name the file that holds it.
+    if let (Some(contents), Some(path)) = (user.as_deref(), user_path) {
+        parse_source(contents, path)?;
+    }
+    if let Some(contents) = workspace.as_deref() {
+        parse_source(contents, &workspace_path)?;
     }
     match (user, workspace) {
         (None, None) => Ok(None),
@@ -1124,6 +1136,64 @@ fn effective_source_with_user(
             Ok(Some((merged, workspace_path)))
         }
     }
+}
+
+/// Parses one source file and attributes every error to `path`: an unknown key,
+/// an invalid value, a legacy section. Validation that depends on inherited
+/// values stays on the merged configuration, so a partial file still loads.
+fn parse_source(contents: &str, path: &Path) -> Result<TowerConfig, ConfigError> {
+    reject_null_agent_memory_timeout(contents)?;
+    let raw = parse_document(contents, path)?;
+    reject_legacy_plugins(&raw, path)?;
+    reject_non_json_initialize(&raw)?;
+    toml::from_str::<TowerConfig>(contents).map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Parses TOML text, keeping the diagnoses that name a specific field.
+fn parse_document(contents: &str, path: &Path) -> Result<toml::Value, ConfigError> {
+    toml::from_str(contents).map_err(|source| {
+        shell_parse_error(contents, &source).unwrap_or_else(|| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source: timeout_parse_error(contents, &source).unwrap_or(source),
+        })
+    })
+}
+
+fn reject_legacy_plugins(raw: &toml::Value, path: &Path) -> Result<(), ConfigError> {
+    let Some(plugins) = raw.get("plugins") else {
+        return Ok(());
+    };
+    let table = plugins.as_table();
+    let has_disabled = table.is_some_and(|plugins| plugins.contains_key("disabled"));
+    let has_formatter = table.is_some_and(|plugins| plugins.contains_key("formatter"));
+    let replacements = match (has_disabled, has_formatter) {
+        (true, false) => vec!["[extensions] disabled"],
+        (false, true) => vec!["[formatter.tools.<id>]"],
+        _ => vec!["[extensions] disabled", "[formatter.tools.<id>]"],
+    };
+
+    Err(ConfigError::LegacySection {
+        path: path.to_path_buf(),
+        section: "[plugins]",
+        replacements,
+    })
+}
+
+fn reject_non_json_initialize(raw: &toml::Value) -> Result<(), ConfigError> {
+    if raw
+        .get("extensions")
+        .and_then(|extensions| extensions.get("initialize"))
+        .is_some_and(contains_non_json_toml_value)
+    {
+        return Err(ConfigError::InvalidExtensionConfiguration {
+            field: "initialize",
+            reason: ExtensionConfigurationReason::NonJsonInitializeValue,
+        });
+    }
+    Ok(())
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>, ConfigError> {
@@ -1145,15 +1215,8 @@ fn merge_documents(
     user_path: Option<&Path>,
     workspace_path: &Path,
 ) -> Result<String, ConfigError> {
-    let user = toml::from_str::<toml::Value>(user).map_err(|source| ConfigError::Parse {
-        path: user_path.unwrap_or(workspace_path).to_path_buf(),
-        source,
-    })?;
-    let workspace =
-        toml::from_str::<toml::Value>(workspace).map_err(|source| ConfigError::Parse {
-            path: workspace_path.to_path_buf(),
-            source,
-        })?;
+    let user = parse_document(user, user_path.unwrap_or(workspace_path))?;
+    let workspace = parse_document(workspace, workspace_path)?;
     toml::to_string(&overlay(user, workspace)).map_err(|source| ConfigError::Merge {
         path: workspace_path.to_path_buf(),
         source,
@@ -1182,49 +1245,21 @@ fn overlay(base: toml::Value, over: toml::Value) -> toml::Value {
 /// changing filesystem permissions.
 fn load_with_path_canonicalizer(
     workspace_root: &Path,
+    user_path: Option<&Path>,
     canonicalize_path: impl Fn(&Path) -> io::Result<PathBuf>,
 ) -> Result<TowerConfig, ConfigError> {
-    let (contents, path) = match effective_source(workspace_root)? {
+    let (contents, path) = match effective_source_with_user(workspace_root, user_path)? {
         Some(found) => found,
         None => return Ok(TowerConfig::default()),
     };
 
     reject_null_agent_memory_timeout(&contents)?;
 
-    let raw: toml::Value = toml::from_str(&contents).map_err(|source| {
-        shell_parse_error(&contents, &source).unwrap_or_else(|| ConfigError::Parse {
-            path: path.clone(),
-            source: timeout_parse_error(&contents, &source).unwrap_or(source),
-        })
-    })?;
+    let raw = parse_document(&contents, &path)?;
 
-    if let Some(plugins) = raw.get("plugins") {
-        let table = plugins.as_table();
-        let has_disabled = table.is_some_and(|plugins| plugins.contains_key("disabled"));
-        let has_formatter = table.is_some_and(|plugins| plugins.contains_key("formatter"));
-        let replacements = match (has_disabled, has_formatter) {
-            (true, false) => vec!["[extensions] disabled"],
-            (false, true) => vec!["[formatter.tools.<id>]"],
-            _ => vec!["[extensions] disabled", "[formatter.tools.<id>]"],
-        };
+    reject_legacy_plugins(&raw, &path)?;
 
-        return Err(ConfigError::LegacySection {
-            path,
-            section: "[plugins]",
-            replacements,
-        });
-    }
-
-    if raw
-        .get("extensions")
-        .and_then(|extensions| extensions.get("initialize"))
-        .is_some_and(contains_non_json_toml_value)
-    {
-        return Err(ConfigError::InvalidExtensionConfiguration {
-            field: "initialize",
-            reason: ExtensionConfigurationReason::NonJsonInitializeValue,
-        });
-    }
+    reject_non_json_initialize(&raw)?;
 
     validate_timeout_values(&raw).map_err(|source| ConfigError::Parse {
         path: path.clone(),
@@ -2426,6 +2461,12 @@ mod tests {
         fs::write(dir.join("config.toml"), body).unwrap();
     }
 
+    /// The production loader without the user file: a developer's own
+    /// `~/.config/tower/config.toml` must not change what a test observes.
+    fn load(workspace_root: &Path) -> Result<TowerConfig, ConfigError> {
+        load_with_user(workspace_root, None)
+    }
+
     fn assert_invalid_semantic_context(
         body: &str,
         expected_field: &'static str,
@@ -2979,6 +3020,13 @@ mod tests {
             empty_xdg,
             Some(PathBuf::from("/home/me/.config/tower/config.toml"))
         );
+        let relative_xdg = user_config_path_from(Some("xdg".into()), Some("/home/me".into()));
+        assert_eq!(
+            relative_xdg,
+            Some(PathBuf::from("/home/me/.config/tower/config.toml")),
+            "a relative XDG_CONFIG_HOME is ignored"
+        );
+        assert_eq!(user_config_path_from(Some("xdg".into()), None), None);
         assert_eq!(user_config_path_from(None, None), None);
     }
 
@@ -3025,19 +3073,140 @@ mod tests {
     }
 
     #[test]
-    fn user_configuration_unknown_key_is_still_rejected() {
+    fn user_unknown_key_names_the_user_file() {
         let workspace = tempdir().unwrap();
         write_config(workspace.path(), "[daemon]\nidle_timeout_secs = 5\n");
         let user = workspace.path().join("user.toml");
         fs::write(&user, "[daemon]\nbogus_key = 1\n").unwrap();
 
-        let (merged, _) = effective_source_with_user(workspace.path(), Some(&user))
-            .unwrap()
-            .unwrap();
-        assert!(
-            toml::from_str::<TowerConfig>(&merged).is_err(),
-            "an unknown key from the user file still fails the load"
+        match load_with_user(workspace.path(), Some(&user)) {
+            Err(ConfigError::Parse { path, source }) => {
+                assert_eq!(path, user);
+                assert!(source.to_string().contains("bogus_key"), "{source}");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn workspace_unknown_key_names_the_workspace_file() {
+        let workspace = tempdir().unwrap();
+        write_config(workspace.path(), "[daemon]\nbogus_key = 1\n");
+        let user = workspace.path().join("user.toml");
+        fs::write(&user, "[daemon]\nidle_timeout_secs = 5\n").unwrap();
+
+        match load_with_user(workspace.path(), Some(&user)) {
+            Err(ConfigError::Parse { path, source }) => {
+                assert_eq!(path, workspace.path().join(".tower").join("config.toml"));
+                assert!(source.to_string().contains("bogus_key"), "{source}");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn user_unknown_key_is_rejected_when_the_workspace_overrides_its_array() {
+        let workspace = tempdir().unwrap();
+        write_config(workspace.path(), "[shell]\ncommands = []\n");
+        let user = workspace.path().join("user.toml");
+        fs::write(
+            &user,
+            "[[shell.commands]]\nname = \"spellcheck\"\nargv = [\"true\"]\ntimeout_sec = 5\n",
+        )
+        .unwrap();
+
+        match load_with_user(workspace.path(), Some(&user)) {
+            Err(ConfigError::Parse { path, source }) => {
+                assert_eq!(path, user);
+                assert!(source.to_string().contains("timeout_sec"), "{source}");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_partial_workspace_override_keeps_the_values_it_does_not_name() {
+        let workspace = tempdir().unwrap();
+        write_config(workspace.path(), "[shell]\ntimeout_secs = 20\n");
+        let user = workspace.path().join("user.toml");
+        fs::write(
+            &user,
+            "[shell]\nenabled = true\nstdout_max_bytes = 65536\nstderr_max_bytes = 65536\n[[shell.commands]]\nname = \"ok\"\nargv = [\"true\"]\n",
+        )
+        .unwrap();
+
+        let config = load_with_user(workspace.path(), Some(&user))
+            .expect("a workspace file may set only the keys it overrides");
+        assert_eq!(config.shell.timeout_secs, 20);
+        assert_eq!(config.shell.commands.len(), 1);
+    }
+
+    #[test]
+    fn validation_that_needs_both_files_runs_on_the_merge() {
+        let workspace = tempdir().unwrap();
+        write_config(
+            workspace.path(),
+            "[lsp.rust]\ncommand = \"rust-analyzer\"\nextensions = [\"rs\"]\n",
         );
+        let user = workspace.path().join("user.toml");
+        fs::write(&user, "[extensions]\nrequest_timeout_secs = 1\n").unwrap();
+
+        assert!(matches!(
+            load_with_user(workspace.path(), Some(&user)),
+            Err(ConfigError::InvalidLspDiagnosticsDeadline {
+                request_timeout_secs: 1,
+                required_margin_secs: 1,
+            })
+        ));
+    }
+
+    #[test]
+    fn timeout_diagnostics_match_whether_or_not_a_user_file_exists() {
+        let invalid = max_seconds_with_representable_millis() + 1;
+        for (body, field) in [
+            (
+                "[shell]\nenabled = true\ntimeout_secs = 18446744073709551615\nstdout_max_bytes = 65536\nstderr_max_bytes = 65536\n[[shell.commands]]\nname = \"ok\"\nargv = [\"true\"]\n"
+                    .to_owned(),
+                "shell.timeout_secs",
+            ),
+            (
+                format!("[extensions]\nrequest_timeout_secs = {invalid}\n"),
+                "extensions.request_timeout_secs",
+            ),
+            (
+                format!(
+                    "[formatter.tools.rustfmt]\nargv = [\"rustfmt\"]\nextensions = [\"rs\"]\ntimeout_secs = {invalid}\n"
+                ),
+                "formatter.tools.rustfmt.timeout_secs",
+            ),
+            (
+                format!(
+                    "[lint.rust]\ncommand = \"cargo\"\ntimeout_secs = {invalid}\nextensions = [\"rs\"]\nformat = \"rustc-json\"\ntarget = \"append\"\n"
+                ),
+                "lint.rust.timeout_secs",
+            ),
+            (
+                format!(
+                    "[debug.rust]\nextensions = [\"rs\"]\ncommand = \"lldb-dap\"\nadapter_type = \"lldb\"\ndefault_timeout_secs = {invalid}\nidle_ttl_secs = 300\n"
+                ),
+                "debug.rust.default_timeout_secs",
+            ),
+        ] {
+            let workspace = tempdir().unwrap();
+            write_config(workspace.path(), &body);
+            let alone = load_with_user(workspace.path(), None)
+                .expect_err("an invalid timeout must fail the load")
+                .to_string();
+
+            let user = workspace.path().join("user.toml");
+            fs::write(&user, "").unwrap();
+            let merged = load_with_user(workspace.path(), Some(&user))
+                .expect_err("an empty user file must not change the diagnosis")
+                .to_string();
+
+            assert_eq!(alone, merged, "{field}: {alone}");
+            assert!(alone.contains(field), "{field}: {alone}");
+        }
     }
 
     #[test]
@@ -3046,10 +3215,9 @@ mod tests {
         let user = workspace.path().join("user.toml");
         fs::write(&user, "[daemon\n").unwrap();
 
-        let error = effective_source_with_user(workspace.path(), Some(&user)).unwrap_err();
-        match error {
-            ConfigError::Parse { path, .. } => assert_eq!(path, user),
-            other => panic!("unexpected error: {other}"),
+        match load_with_user(workspace.path(), Some(&user)) {
+            Err(ConfigError::Parse { path, .. }) => assert_eq!(path, user),
+            other => panic!("unexpected result: {other:?}"),
         }
     }
 
@@ -3243,7 +3411,7 @@ path = "../library-src"
             workspace.path(),
             "[[dependencies.roots]]\nid = \"unreadable\"\npath = \"unreadable-root\"\n",
         );
-        let error = load_with_path_canonicalizer(workspace.path(), |path| {
+        let error = load_with_path_canonicalizer(workspace.path(), None, |path| {
             if path == unreadable {
                 Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -3368,7 +3536,7 @@ path = "../library-src"
             workspace.path(),
             "[[dependencies.roots]]\nid = \"unreadable\"\npath = \"vendor/unreadable\"\n",
         );
-        let config = load_with_path_canonicalizer(workspace.path(), |path| {
+        let config = load_with_path_canonicalizer(workspace.path(), None, |path| {
             if path == unreadable {
                 Err(io::Error::from(io::ErrorKind::PermissionDenied))
             } else {
@@ -3466,7 +3634,7 @@ path = "../library-src"
         let workspace = tempdir().unwrap();
         write_config(workspace.path(), "[extensions]\ndisabled = [\"ast\"]\n");
 
-        let config = load_with_path_canonicalizer(workspace.path(), |_| {
+        let config = load_with_path_canonicalizer(workspace.path(), None, |_| {
             panic!("zero dependency roots must not invoke path canonicalization")
         })
         .expect("unrelated configuration must load without dependency discovery");
@@ -4727,7 +4895,7 @@ path = "{}"
                 privacy_sentinel.display(),
             ),
         );
-        let error = load_with_path_canonicalizer(tmp.path(), |path| {
+        let error = load_with_path_canonicalizer(tmp.path(), None, |path| {
             if path == permission_denied_path {
                 Err(io::Error::from(io::ErrorKind::PermissionDenied))
             } else {
