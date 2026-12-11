@@ -595,7 +595,7 @@ impl Runtime {
             if let Err(error) = self.recover_index_fault() {
                 return Ok(self.catch_up_failure(error));
             }
-            if let Some(error) = self.pending_error.clone() {
+            if let Some(error) = self.take_pending_catch_up_failure() {
                 return Ok(error);
             }
             if let Some(epoch) = &self.epoch
@@ -649,6 +649,16 @@ impl Runtime {
         result["ready"] = json!(false);
         result["generation"] = json!(self.generation());
         result
+    }
+
+    fn take_pending_catch_up_failure(&mut self) -> Option<Value> {
+        let mut result = self.pending_error.take()?;
+        self.epoch = None;
+        self.staged.clear();
+        self.catch_up_retry_required = true;
+        result["ready"] = json!(false);
+        result["generation"] = json!(self.generation());
+        Some(result)
     }
 }
 

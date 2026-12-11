@@ -62,6 +62,7 @@ fn serve_debug() {
 
     while let Some(frame) = next_frame(&mut lines, &mut queued) {
         match frame {
+            QueuedFrame::InvalidRequest { .. } => {}
             QueuedFrame::Notification { .. } => {}
             QueuedFrame::Request { id, method, params } => match method.as_str() {
                 "initialize" => {

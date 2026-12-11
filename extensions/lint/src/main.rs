@@ -42,6 +42,7 @@ fn serve_lint_check() {
 
     while let Some(frame) = next_frame(&mut lines, &mut queued) {
         match frame {
+            QueuedFrame::InvalidRequest { .. } => {}
             QueuedFrame::Notification { method, .. } if method.is_empty() => {}
             QueuedFrame::Notification { .. } => {}
             QueuedFrame::Request { id, method, params } => match method.as_str() {

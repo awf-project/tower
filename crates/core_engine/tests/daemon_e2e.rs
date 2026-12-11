@@ -2272,50 +2272,45 @@ async fn connect_or_spawn_without_configured_budget_initializes() {
     .await;
 }
 
-#[tokio::test]
-async fn auto_spawned_daemon_loads_extensions_from_client_extensions_dir() {
-    use core_engine::adapters::daemon::client::connect_or_spawn_with_extensions_dir;
+#[cfg(unix)]
+fn install_instrumented_hello(extensions: &Path, startup_marker: &Path, extension_stderr: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let wrapper = extensions.join("hello-wrapper.sh");
+    let binary = workspace_root().join("target/debug/hello_extension");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nset -eu\nexec 2>>{}\nmarker={}\nmarker_tmp=\"${{marker}}.tmp.$$\"\nprintf '%s\\n' \"$$\" > \"$marker_tmp\"\nmv \"$marker_tmp\" \"$marker\"\nexec {}\n",
+            shell_quote(extension_stderr),
+            shell_quote(startup_marker),
+            shell_quote(&binary),
+        ),
+    )
+    .expect("write hello launch wrapper");
+    let mut permissions = fs::metadata(&wrapper).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&wrapper, permissions).expect("make hello launch wrapper executable");
 
-    let workspace = tempdir().unwrap();
-    let extensions = tempdir().unwrap();
-    let hello_dir = extensions.path().join("hello");
+    let hello_dir = extensions.join("hello");
     fs::create_dir_all(&hello_dir).unwrap();
-    let binary = workspace_root()
-        .join("target/debug/hello_extension")
-        .to_string_lossy()
-        .replace('\\', "\\\\");
-    let manifest = fs::read_to_string(workspace_root().join("extensions/hello/extension.toml"))
-        .expect("read shipped hello manifest")
-        .lines()
-        .map(|line| {
-            if line.trim_start().starts_with("command") {
-                format!("command = [\"{binary}\"]")
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    fs::write(hello_dir.join("extension.toml"), manifest).unwrap();
+    let mut manifest: extension_protocol::ExtensionManifest =
+        toml::from_str(include_str!("../../../extensions/hello/extension.toml"))
+            .expect("parse shipped hello manifest");
+    manifest.command = vec![wrapper.to_str().expect("UTF-8 wrapper path").to_owned()];
+    fs::write(
+        hello_dir.join("extension.toml"),
+        toml::to_string(&manifest).unwrap(),
+    )
+    .unwrap();
+}
 
-    core_engine::adapters::daemon::client::register_test_daemon_exe(std::path::Path::new(env!(
-        "CARGO_BIN_EXE_tower"
-    )));
-    let _conn = connect_or_spawn_with_extensions_dir(workspace.path(), Some(extensions.path()))
-        .await
-        .expect("connect-or-spawn");
-
-    let opts = GlobalOpts {
-        workspace_dir: Some(workspace.path().to_path_buf()),
-        extensions_dir: None,
-    };
+#[cfg(unix)]
+async fn assert_greet_registered(opts: &GlobalOpts) {
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let loaded = loop {
-        let status = core_engine::adapters::daemon::client::send_control_async(
-            &opts,
-            ControlRequest::Status,
-        )
-        .await;
+        let status =
+            core_engine::adapters::daemon::client::send_control_async(opts, ControlRequest::Status)
+                .await;
         if let Ok(ControlResponse::Status(s)) = &status
             && !s.extensions.is_empty()
         {
@@ -2331,10 +2326,188 @@ async fn auto_spawned_daemon_loads_extensions_from_client_extensions_dir() {
         loaded.iter().any(|tool| tool == "greet"),
         "expected the hello extension's greet tool, got {loaded:?}"
     );
+}
 
-    let _ =
-        core_engine::adapters::daemon::client::send_control_async(&opts, ControlRequest::Shutdown)
-            .await;
+#[cfg(unix)]
+async fn send_hello_request(
+    connection: &mut UnixStream,
+    frames: &mut Vec<String>,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Value {
+    let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string();
+    write_line(connection, &frame)
+        .await
+        .expect("write MCP request");
+    frames.push(frame);
+    read_mcp_response(connection, id, Duration::from_secs(10)).await
+}
+
+#[cfg(unix)]
+async fn initialize_hello_client(connection: &mut UnixStream, frames: &mut Vec<String>) {
+    connection
+        .write_all(Handshake::new(ClientRole::Mcp).to_line().as_bytes())
+        .await
+        .expect("send MCP handshake");
+    let response = send_hello_request(connection, frames, 1, "initialize", json!({
+        "protocolVersion":"2024-11-05", "capabilities":{}, "clientInfo":{"name":"lazy-hello-test","version":"0"}
+    })).await;
+    assert!(
+        response.get("result").is_some(),
+        "MCP initialize failed: {response}"
+    );
+    let initialized = json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string();
+    write_line(connection, &initialized)
+        .await
+        .expect("complete MCP initialization");
+    frames.push(initialized);
+}
+
+#[cfg(unix)]
+async fn shutdown_hello_and_check_exit(workspace: &Path, opts: &GlobalOpts, startup_marker: &Path) {
+    let child_pid = only_recorded_pid(startup_marker, "hello");
+    let child_pid_arg = child_pid.to_string();
+    let child_is_alive = || {
+        Command::new("kill")
+            .args(["-0", child_pid_arg.as_str()])
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    };
+    assert!(
+        child_is_alive(),
+        "the recorded hello child PID {child_pid} must be live before shutdown"
+    );
+
+    let shutdown =
+        core_engine::adapters::daemon::client::send_control_async(opts, ControlRequest::Shutdown)
+            .await
+            .expect("request daemon shutdown");
+    assert!(matches!(shutdown, ControlResponse::Ok));
+    wait_until(Duration::from_secs(10), || {
+        matches!(probe_owner(workspace), Ok(OwnerLiveness::Dead))
+    });
+    wait_until(Duration::from_secs(10), || !child_is_alive());
+}
+
+#[cfg(unix)]
+fn assert_hello_logs_are_private(
+    workspace: &Path,
+    extension_stderr: &Path,
+    workspace_content: &str,
+    frames: &[String],
+) {
+    let daemon_log = fs::read_to_string(core_engine::adapters::daemon::socket::log_path(workspace))
+        .expect("read captured daemon output");
+    let extension_log =
+        fs::read_to_string(extension_stderr).expect("read captured wrapper and child stderr");
+    assert!(
+        extension_log.is_empty(),
+        "wrapper and hello child wrote stderr: {extension_log}"
+    );
+    for (name, captured) in [
+        ("daemon", daemon_log.as_str()),
+        ("extension", extension_log.as_str()),
+    ] {
+        for forbidden in [
+            "Tower",
+            workspace_content,
+            "RunError",
+            "PluginError",
+            "hello extension failed",
+        ] {
+            assert!(
+                !captured.contains(forbidden),
+                "{name} output leaked private content or SDK internals: {captured}"
+            );
+        }
+        for frame in frames {
+            assert!(
+                !captured.contains(frame),
+                "{name} output leaked a raw protocol frame: {captured}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_greeting_request_lazily_starts_the_extension() {
+    use core_engine::adapters::daemon::client::connect_or_spawn_with_extensions_dir;
+
+    let workspace = tempdir().unwrap();
+    let extensions = tempdir().unwrap();
+    let instrumentation = tempdir().unwrap();
+    let startup_marker = instrumentation.path().join("hello-started");
+    let extension_stderr = instrumentation.path().join("hello-stderr.log");
+    let workspace_content = "workspace-private-content-sentinel";
+    fs::write(workspace.path().join("private.txt"), workspace_content).unwrap();
+
+    install_instrumented_hello(extensions.path(), &startup_marker, &extension_stderr);
+    core_engine::adapters::daemon::client::register_test_daemon_exe(std::path::Path::new(env!(
+        "CARGO_BIN_EXE_tower"
+    )));
+    let mut connection =
+        connect_or_spawn_with_extensions_dir(workspace.path(), Some(extensions.path()))
+            .await
+            .expect("connect-or-spawn");
+    assert!(
+        !startup_marker.exists(),
+        "daemon connection must not activate a lazy extension"
+    );
+
+    let opts = GlobalOpts {
+        workspace_dir: Some(workspace.path().to_path_buf()),
+        extensions_dir: None,
+    };
+    assert_greet_registered(&opts).await;
+    assert!(
+        !startup_marker.exists(),
+        "status observation must not activate a lazy extension"
+    );
+
+    let mut frames = Vec::new();
+    initialize_hello_client(&mut connection, &mut frames).await;
+    let list_response =
+        send_hello_request(&mut connection, &mut frames, 2, "tools/list", json!({})).await;
+    let advertised_tools = list_response["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tools/list response lacks tools: {list_response}"));
+    assert!(
+        advertised_tools
+            .iter()
+            .any(|tool| tool["name"] == "tower_hello_greet"),
+        "tools/list must advertise tower_hello_greet: {list_response}"
+    );
+    assert!(
+        !startup_marker.exists(),
+        "tools/list must not activate a lazy extension"
+    );
+
+    let response = send_hello_request(
+        &mut connection,
+        &mut frames,
+        3,
+        "tools/call",
+        json!({"name":"tower_hello_greet","arguments":{"name":"Tower"}}),
+    )
+    .await;
+    assert_eq!(tool_payload(&response), json!("Hello, Tower!"));
+    assert!(
+        startup_marker.exists(),
+        "the first greeting request must activate the extension"
+    );
+
+    drop(connection);
+    shutdown_hello_and_check_exit(workspace.path(), &opts, &startup_marker).await;
+    assert_hello_logs_are_private(
+        workspace.path(),
+        &extension_stderr,
+        workspace_content,
+        &frames,
+    );
 }
 
 #[cfg(unix)]

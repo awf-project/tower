@@ -33,6 +33,9 @@ pub enum QueuedFrame {
         method: String,
         params: Value,
     },
+    InvalidRequest {
+        envelope: Value,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,7 +108,25 @@ pub fn write_envelope(out: &Arc<Mutex<impl Write>>, envelope: Value) -> Result<(
 }
 
 pub fn frame_from_envelope(envelope: Value) -> Option<QueuedFrame> {
-    let method = envelope.get("method").and_then(Value::as_str)?;
+    let Some(method) = envelope.get("method") else {
+        return if envelope.get("result").is_some() || envelope.get("error").is_some() {
+            None
+        } else {
+            Some(QueuedFrame::InvalidRequest { envelope })
+        };
+    };
+    if envelope.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || !method.is_string()
+        || envelope.get("result").is_some()
+        || envelope.get("error").is_some()
+        || envelope
+            .get("id")
+            .is_some_and(|id| !matches!(id, Value::String(_) | Value::Number(_) | Value::Null))
+    {
+        return Some(QueuedFrame::InvalidRequest { envelope });
+    }
+
+    let method = method.as_str()?;
     let params = envelope.get("params").cloned().unwrap_or(Value::Null);
     let id = envelope.get("id").cloned();
 
@@ -169,18 +190,36 @@ where
         }
 
         let envelope: Value = serde_json::from_str(line)?;
-        if envelope.get("id") == Some(&expected) {
-            if let Some(result) = envelope.get("result") {
-                return Ok(result.clone());
-            }
-            if let Some(error) = envelope.get("error") {
-                return Err(HarnessError::HostError(error.clone()));
-            }
+        if envelope.get("method").is_none()
+            && envelope.get("id") == Some(&expected)
+            && envelope.get("result").is_none()
+            && envelope.get("error").is_none()
+        {
             return Err(HarnessError::MalformedResponse);
         }
-
-        if let Some(frame) = frame_from_envelope(envelope) {
+        if let Some(frame) = frame_from_envelope(envelope.clone()) {
             queued.push_back(frame);
+            continue;
+        }
+        let result = envelope.get("result");
+        let error = envelope.get("error");
+
+        if result.is_none() && error.is_none() {
+            continue;
+        }
+
+        if envelope.get("id") == Some(&expected) {
+            if envelope.get("jsonrpc") != Some(&Value::String("2.0".to_owned()))
+                || result.is_some() == error.is_some()
+            {
+                return Err(HarnessError::MalformedResponse);
+            }
+
+            return match (result, error) {
+                (Some(result), None) => Ok(result.clone()),
+                (None, Some(error)) => Err(HarnessError::HostError(error.clone())),
+                _ => Err(HarnessError::MalformedResponse),
+            };
         }
     }
 }
@@ -339,6 +378,25 @@ mod tests {
             frame_from_envelope(json!({"jsonrpc": "2.0", "id": 99, "error": {"code": 1}})),
             None
         );
+        for envelope in [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "shutdown",
+                "result": {"type": "Ack"}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "shutdown",
+                "error": {"code": -32_000, "message": "private marker"}
+            }),
+        ] {
+            assert_eq!(
+                frame_from_envelope(envelope.clone()),
+                Some(QueuedFrame::InvalidRequest { envelope })
+            );
+        }
         assert_eq!(
             frame_from_envelope(json!({
                 "jsonrpc": "2.0",
@@ -415,6 +473,21 @@ mod tests {
             Ok(json!({"jsonrpc": "2.0", "id": 1, "result": "stale"}).to_string()),
             Ok(json!({
                 "jsonrpc": "2.0",
+                "id": 2,
+                "method": "invokeTool",
+                "result": "stale response-shaped frame"
+            })
+            .to_string()),
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "invokeTool",
+                "params": {"name": "same-id-check"},
+                "error": {"code": -32_000, "message": "collision"}
+            })
+            .to_string()),
+            Ok(json!({
+                "jsonrpc": "2.0",
                 "id": "host-request",
                 "method": "invokeTool",
                 "params": {"name": "check"}
@@ -439,6 +512,23 @@ mod tests {
                 QueuedFrame::Notification {
                     method: "event/alreadyQueued".to_owned(),
                     params: json!({"seq": 0}),
+                },
+                QueuedFrame::InvalidRequest {
+                    envelope: json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "invokeTool",
+                        "result": "stale response-shaped frame"
+                    }),
+                },
+                QueuedFrame::InvalidRequest {
+                    envelope: json!({
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "invokeTool",
+                        "params": {"name": "same-id-check"},
+                        "error": {"code": -32_000, "message": "collision"}
+                    }),
                 },
                 QueuedFrame::Request {
                     id: Some(json!("host-request")),
@@ -482,6 +572,23 @@ mod tests {
         assert_eq!(
             queued,
             VecDeque::from([
+                QueuedFrame::InvalidRequest {
+                    envelope: json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "invokeTool",
+                        "result": "stale response-shaped frame"
+                    }),
+                },
+                QueuedFrame::InvalidRequest {
+                    envelope: json!({
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "invokeTool",
+                        "params": {"name": "same-id-check"},
+                        "error": {"code": -32_000, "message": "collision"}
+                    }),
+                },
                 QueuedFrame::Request {
                     id: Some(json!("host-request")),
                     method: "invokeTool".to_owned(),
@@ -538,5 +645,37 @@ mod tests {
         let mut parse_lines = vec![Ok("{".to_owned())].into_iter();
         let parse = read_host_response(&mut parse_lines, 7, &mut queued).unwrap_err();
         assert!(matches!(parse, HarnessError::Parse(_)));
+    }
+
+    #[test]
+    fn matching_response_requires_valid_jsonrpc_and_exactly_one_outcome() {
+        let invalid_matching_envelopes = [
+            r#"{"id":12,"result":true}"#,
+            r#"{"jsonrpc":"1.0","id":12,"result":true}"#,
+            r#"{"jsonrpc":"2.0","id":12}"#,
+            r#"{"jsonrpc":"2.0","id":12,"result":true,"error":{"code":-32000}}"#,
+        ];
+
+        for envelope in invalid_matching_envelopes {
+            let mut lines = vec![Ok(envelope.to_owned())].into_iter();
+            let mut queued = VecDeque::new();
+
+            let error = read_host_response(&mut lines, 12, &mut queued).unwrap_err();
+
+            assert!(matches!(error, HarnessError::MalformedResponse));
+            assert!(queued.is_empty());
+        }
+
+        let mut lines = vec![
+            Ok(r#"{"jsonrpc":"2.0","id":"12","result":"wrong id type"}"#.to_owned()),
+            Ok(r#"{"jsonrpc":"2.0","id":12,"result":"matched"}"#.to_owned()),
+        ]
+        .into_iter();
+        let mut queued = VecDeque::new();
+
+        let result = read_host_response(&mut lines, 12, &mut queued).unwrap();
+
+        assert_eq!(result, Value::String("matched".to_owned()));
+        assert!(queued.is_empty());
     }
 }

@@ -1,0 +1,14 @@
+name = "sdk_protocol_fixture"
+version = "0.1.0"
+command = ["sdk_protocol_fixture"]
+
+[[tools]]
+name = "observe"
+description = "Return deterministic SDK fixture lifecycle observations."
+schema_json = '{"type":"object","properties":{},"additionalProperties":false}'
+
+[events]
+subscribe = ["event/fileChanged"]
+
+[capabilities]
+required = ["read_file"]

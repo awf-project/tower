@@ -4,6 +4,7 @@ members = [
     "crates/core_engine",
     "crates/extension_sidecar_harness",
     "crates/extension_protocol",
+    "crates/extension_sdk",
     "extensions/test_helper",
     "extensions/fixtures/hang_forever",
     "extensions/fixtures/crash_on_init",
@@ -27,6 +28,7 @@ default-members = [
     "crates/core_engine",
     "crates/extension_sidecar_harness",
     "crates/extension_protocol",
+    "crates/extension_sdk",
     # test_helper extension binary — compiled natively by the pre-test
     # `cargo build --workspace --bins` step so spec 23 tests can spawn it.
     "extensions/test_helper",

@@ -40,7 +40,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use extension_protocol::{Activation, Capability, ExtensionFault, ExtensionManifest};
+use extension_protocol::{
+    Activation, Capability, ExtensionFault, ExtensionManifest, ManifestValidationError,
+};
 use serde_json::Value;
 
 use super::host_deps::HostDeps;
@@ -162,6 +164,10 @@ pub enum ManifestLoadError {
         path: PathBuf,
         source: toml::de::Error,
     },
+    InvalidDeclaration {
+        path: PathBuf,
+        source: ManifestValidationError,
+    },
     /// The manifest is valid but violates the activation rule:
     /// a `lazy` extension cannot subscribe to events (AC3 / UN1).
     LazyWithEvents {
@@ -181,6 +187,9 @@ impl std::fmt::Display for ManifestLoadError {
             Self::Parse { path, source } => {
                 write!(f, "invalid manifest {}: {source}", path.display())
             }
+            Self::InvalidDeclaration { path, source } => {
+                write!(f, "invalid declaration {}: {source}", path.display())
+            }
             Self::LazyWithEvents { name, events } => write!(
                 f,
                 "extension '{name}' declares activation=lazy but subscribes to events {:?}; \
@@ -191,7 +200,14 @@ impl std::fmt::Display for ManifestLoadError {
     }
 }
 
-impl std::error::Error for ManifestLoadError {}
+impl std::error::Error for ManifestLoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidDeclaration { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
 
 // ── Directory resolution ──────────────────────────────────────────────────────
 
@@ -345,6 +361,17 @@ pub fn read_manifests_from_dir(
                 continue;
             }
         };
+
+        if let Err(source) = manifest.validate() {
+            errors.push((
+                ext_dir.clone(),
+                ManifestLoadError::InvalidDeclaration {
+                    path: manifest_path,
+                    source,
+                },
+            ));
+            continue;
+        }
 
         // Validate: lazy + events → error (UN1 / AC3).
         if manifest.activation == Activation::Lazy && !manifest.events.subscribe.is_empty() {
@@ -771,7 +798,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use extension_protocol::manifest::{CapabilitiesSection, EventsSection};
-    use extension_protocol::{Activation, ExtensionManifest};
+    use extension_protocol::{Activation, ExtensionManifest, ManifestValidationError};
     use tempfile::TempDir;
 
     use super::{
@@ -1463,6 +1490,155 @@ schema_json = "{}"
             "good extension must load despite malformed sibling"
         );
         assert_eq!(tools[0].1.name, "do_thing");
+    }
+
+    const CAPTURE_WARNINGS_ROOT: &str = "TOWER_TEST_INVALID_DECLARATION_CAPTURE_WARNINGS_ROOT";
+
+    fn tool_declaration(name: &str, description: &str, schema: &str) -> String {
+        format!(
+            "[[tools]]\nname = {name:?}\ndescription = {description:?}\nschema_json = {schema:?}\n"
+        )
+    }
+
+    fn install_declaration_fixtures(root: &Path) -> Vec<(&'static str, ManifestValidationError)> {
+        let duplicate = tool_declaration("duplicate_tool", "Duplicate", "{}");
+        let cases = [
+            (
+                "a-empty-name",
+                tool_declaration("", "Empty name", "{}"),
+                ManifestValidationError::EmptyToolName,
+            ),
+            (
+                "b-empty-description",
+                tool_declaration("empty_description", "", "{}"),
+                ManifestValidationError::EmptyToolDescription {
+                    name: "empty_description".into(),
+                },
+            ),
+            (
+                "c-malformed-schema",
+                tool_declaration(
+                    "malformed_schema",
+                    "Malformed schema",
+                    "PRIVATE_SCHEMA_SENTINEL",
+                ),
+                ManifestValidationError::InvalidInputSchema {
+                    name: "malformed_schema".into(),
+                },
+            ),
+            (
+                "d-non-object-schema",
+                tool_declaration("non_object_schema", "Non-object schema", "[]"),
+                ManifestValidationError::InvalidInputSchema {
+                    name: "non_object_schema".into(),
+                },
+            ),
+            (
+                "e-duplicate-name",
+                duplicate.repeat(2),
+                ManifestValidationError::DuplicateToolName {
+                    name: "duplicate_tool".into(),
+                },
+            ),
+        ];
+        let valid = minimal_manifest_toml("valid", "lazy")
+            + &tool_declaration("valid_tool", "Valid tool", "{}");
+        write_manifest(root, "z-valid", &valid);
+        cases
+            .into_iter()
+            .map(|(dir, declarations, error)| {
+                write_manifest(
+                    root,
+                    dir,
+                    &(minimal_manifest_toml(dir, "lazy") + &declarations),
+                );
+                (dir, error)
+            })
+            .collect()
+    }
+
+    fn assert_declaration_error(
+        error: &ManifestLoadError,
+        manifest: &Path,
+        expected: &ManifestValidationError,
+    ) {
+        let ManifestLoadError::InvalidDeclaration { path, source } = error else {
+            panic!(
+                "expected InvalidDeclaration for {}, got {error:?}",
+                manifest.display()
+            );
+        };
+        assert_eq!(path, manifest);
+        assert_eq!(source, expected);
+        assert_eq!(
+            error.to_string(),
+            format!("invalid declaration {}: {expected}", manifest.display())
+        );
+        let chained_source = std::error::Error::source(error)
+            .and_then(|source| source.downcast_ref::<ManifestValidationError>());
+        assert_eq!(chained_source, Some(expected));
+    }
+
+    fn capture_registration_warnings(root: &Path) -> String {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(
+                "adapters::extension::discovery::tests::invalid_tool_declarations_are_not_registered",
+            )
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(CAPTURE_WARNINGS_ROOT, root)
+            .output()
+            .expect("warning-capture child test must run");
+        assert!(
+            output.status.success(),
+            "warning-capture child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        String::from_utf8(output.stderr).unwrap()
+    }
+
+    #[test]
+    fn invalid_tool_declarations_are_not_registered() {
+        if let Some(root) = std::env::var_os(CAPTURE_WARNINGS_ROOT) {
+            let registry = super::load_extensions_into_registry(
+                &[PathBuf::from(root)],
+                make_host_deps(),
+                std::time::Duration::from_secs(1),
+                &[],
+                &ExtensionInitConfigMap::new(),
+            );
+            let tools = registry.declared_tools();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0].0.as_str(), "valid");
+            assert_eq!(tools[0].1.name, "valid_tool");
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let cases = install_declaration_fixtures(tmp.path());
+        let mut errors = Vec::new();
+        let found = read_manifests_from_dir(tmp.path(), &mut errors);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.name, "valid");
+        assert_eq!(errors.len(), cases.len());
+
+        let mut expected_warnings = String::new();
+        for ((dir, expected), (extension_dir, error)) in cases.iter().zip(&errors) {
+            assert_eq!(extension_dir, &tmp.path().join(dir));
+            let manifest = extension_dir.join("extension.toml");
+            assert_declaration_error(error, &manifest, expected);
+            expected_warnings.push_str(&format!(
+                "tower: warning — skipping extension: invalid declaration {}: {expected}\n",
+                manifest.display()
+            ));
+        }
+        let captured_warnings = capture_registration_warnings(tmp.path());
+        assert_eq!(captured_warnings, expected_warnings);
+        assert!(!captured_warnings.contains("PRIVATE_SCHEMA_SENTINEL"));
+        assert!(!captured_warnings.contains("schema_json"));
+        assert!(!captured_warnings.contains("expected value"));
     }
 
     /// AC3: lazy+events extension is rejected (never registered).

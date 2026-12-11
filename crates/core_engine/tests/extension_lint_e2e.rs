@@ -1942,11 +1942,22 @@ wait
         "params": { "name": "check", "params": { "path": "src/main.txt" } } }));
     let read = child.read_frame();
     assert_eq!(read["method"], "workspace/readFile");
-    let started = Instant::now();
-    child.write_frame(
-        json!({ "jsonrpc": "2.0", "id": read["id"], "result": "x".repeat(2 * 1024 * 1024) }),
-    );
-    let response = child.read_frame();
+    // Only the closed-stdin case needs enough data to fill the pipe.
+    let content = if closes_stdin {
+        "x".repeat(2 * 1024 * 1024)
+    } else {
+        String::new()
+    };
+    child.write_frame(json!({ "jsonrpc": "2.0", "id": read["id"], "result": content }));
+
+    // The subprocess budget starts after the host's readFile round trip.
+    let direct_pid = workspace.root().join(".tower/direct.pid");
+    let startup_deadline = Instant::now() + TEST_TIMEOUT;
+    while !direct_pid.exists() {
+        assert!(Instant::now() < startup_deadline, "linter did not start");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let response = child.read_frame_with_timeout(Duration::from_secs(3));
     assert_eq!(response["id"], 1);
     assert_eq!(
         response["result"]["data"]["error"]["code"],
@@ -1956,10 +1967,9 @@ wait
             "lint_timeout"
         }
     );
-    assert!(started.elapsed() < Duration::from_secs(3));
     // Observe cleanup while the sidecar is still running, before owner shutdown.
     assert!(child.child.try_wait().unwrap().is_none());
-    assert_process_exits(&workspace.root().join(".tower/direct.pid"));
+    assert_process_exits(&direct_pid);
     assert_process_exits(&workspace.root().join(".tower/descendant.pid"));
     child.write_frame(json!({ "jsonrpc": "2.0", "id": 2, "method": "deliverEvent", "params": {} }));
     assert_eq!(
@@ -2188,9 +2198,13 @@ impl ProtocolChild {
     }
 
     fn read_frame(&mut self) -> Value {
+        self.read_frame_with_timeout(TEST_TIMEOUT)
+    }
+
+    fn read_frame_with_timeout(&mut self, timeout: Duration) -> Value {
         let line = self
             .stdout
-            .recv_timeout(TEST_TIMEOUT)
+            .recv_timeout(timeout)
             .expect("sidecar must return a frame within the test budget");
         assert!(
             !line.is_empty(),
