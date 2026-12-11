@@ -5,7 +5,22 @@
 //! tools it contributes, the events it subscribes to, and the host capabilities
 //! it requires.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ManifestValidationError {
+    #[error("tool name must not be empty")]
+    EmptyToolName,
+    #[error("tool '{name}' description must not be empty")]
+    EmptyToolDescription { name: String },
+    #[error("tool '{name}' input schema must be a JSON object")]
+    InvalidInputSchema { name: String },
+    #[error("duplicate tool name '{name}'")]
+    DuplicateToolName { name: String },
+}
 
 /// Parsed contents of an `extension.toml` manifest file.
 ///
@@ -116,6 +131,51 @@ pub struct ToolDecl {
     pub schema_json: String,
 }
 
+impl ToolDecl {
+    pub fn validate(&self) -> Result<(), ManifestValidationError> {
+        if self.name.trim().is_empty() {
+            return Err(ManifestValidationError::EmptyToolName);
+        }
+
+        if self.description.trim().is_empty() {
+            return Err(ManifestValidationError::EmptyToolDescription {
+                name: self.name.clone(),
+            });
+        }
+
+        let schema =
+            serde_json::from_str::<serde_json::Value>(&self.schema_json).map_err(|_| {
+                ManifestValidationError::InvalidInputSchema {
+                    name: self.name.clone(),
+                }
+            })?;
+        if !schema.is_object() {
+            return Err(ManifestValidationError::InvalidInputSchema {
+                name: self.name.clone(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+impl ExtensionManifest {
+    pub fn validate(&self) -> Result<(), ManifestValidationError> {
+        let mut tool_names = HashSet::with_capacity(self.tools.len());
+
+        for tool in &self.tools {
+            tool.validate()?;
+            if !tool_names.insert(tool.name.as_str()) {
+                return Err(ManifestValidationError::DuplicateToolName {
+                    name: tool.name.clone(),
+                });
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// Event subscription section in `extension.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct EventsSection {
@@ -190,7 +250,114 @@ pub enum EventKind {
 
 #[cfg(test)]
 mod tests {
-    use super::Capability;
+    use crate::{Activation, Capability, ExtensionManifest, ManifestValidationError, ToolDecl};
+
+    fn tool(name: &str, description: &str, schema_json: &str) -> ToolDecl {
+        ToolDecl {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            schema_json: schema_json.to_owned(),
+        }
+    }
+
+    fn manifest(tools: Vec<ToolDecl>) -> ExtensionManifest {
+        ExtensionManifest {
+            name: "test_extension".to_owned(),
+            version: "0.1.0".to_owned(),
+            command: vec!["test_extension".to_owned()],
+            activation: Activation::Lazy,
+            tools,
+            events: Default::default(),
+            capabilities: Default::default(),
+        }
+    }
+
+    #[test]
+    fn empty_tool_name_is_rejected() {
+        let declaration = tool(" \t\n", "Search the workspace", "{}");
+        let original = declaration.clone();
+
+        let error = declaration.validate().unwrap_err();
+
+        assert_eq!(error, ManifestValidationError::EmptyToolName);
+        assert_eq!(error.to_string(), "tool name must not be empty");
+        assert_eq!(declaration, original);
+    }
+
+    #[test]
+    fn empty_tool_description_is_rejected() {
+        let invalid = tool("search", " \t\n", "{}");
+        let expected = ManifestValidationError::EmptyToolDescription {
+            name: "search".to_owned(),
+        };
+
+        assert_eq!(invalid.validate().unwrap_err(), expected);
+
+        let error = manifest(vec![tool("read", "Read a file", "{}"), invalid])
+            .validate()
+            .unwrap_err();
+        assert_eq!(error, expected);
+        assert_eq!(
+            error.to_string(),
+            "tool 'search' description must not be empty"
+        );
+    }
+
+    #[test]
+    fn invalid_input_schema_is_rejected() {
+        for schema_json in ["{", "42", "[]", "null"] {
+            let declaration = tool("search", "Search the workspace", schema_json);
+            let error = declaration.validate().unwrap_err();
+
+            assert_eq!(
+                error,
+                ManifestValidationError::InvalidInputSchema {
+                    name: "search".to_owned(),
+                }
+            );
+            assert_eq!(
+                error.to_string(),
+                "tool 'search' input schema must be a JSON object"
+            );
+            assert_eq!(
+                format!("{error:?}"),
+                "InvalidInputSchema { name: \"search\" }"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_tool_names_are_rejected() {
+        let error = manifest(vec![
+            tool("search", "Search the workspace", "{}"),
+            tool("search", "Search another source", r#"{"type":"object"}"#),
+        ])
+        .validate()
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            ManifestValidationError::DuplicateToolName {
+                name: "search".to_owned(),
+            }
+        );
+        assert_eq!(error.to_string(), "duplicate tool name 'search'");
+    }
+
+    #[test]
+    fn object_input_schema_is_accepted() {
+        let declaration = tool(
+            " search ",
+            " Search the workspace ",
+            r#"{"type":"object","properties":{}}"#,
+        );
+        let original = declaration.clone();
+
+        assert_eq!(declaration.validate(), Ok(()));
+        assert_eq!(declaration, original);
+        assert_eq!(manifest(vec![declaration]).validate(), Ok(()));
+        assert_eq!(manifest(Vec::new()).validate(), Ok(()));
+    }
 
     #[test]
     fn request_apply_edits_capability_exists() {

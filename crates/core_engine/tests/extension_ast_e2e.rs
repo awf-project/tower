@@ -1,5 +1,3 @@
-// Feature: F009
-// Feature: B001
 //! End-to-end integration tests for the `ast` native extension (spec 26).
 //!
 //! # What this verifies
@@ -37,9 +35,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use extension_protocol::manifest::{Activation, CapabilitiesSection, EventsSection};
+use extension_protocol::manifest::{
+    Activation, CapabilitiesSection, EventsSection, ManifestValidationError,
+};
 use extension_protocol::{Event, ExtensionManifest};
 
+use core_engine::adapters::extension::discovery::{ManifestLoadError, read_manifests_from_dir};
 use core_engine::adapters::extension::host_deps::ApplyEditsHostPort;
 use core_engine::adapters::extension::host_deps::UnsupportedApplyEditsHost;
 use core_engine::adapters::extension::{HostDeps, SidecarHostAdapter};
@@ -48,7 +49,9 @@ use core_engine::adapters::mcp::extension_merged_registry::ExtensionMergedRegist
 use core_engine::adapters::mcp::native_tools::EngineState;
 use core_engine::adapters::mcp::registry::ToolRegistry;
 use core_engine::adapters::{InMemoryAstIndex, InMemoryFs, InMemoryStorage};
-use core_engine::domain::extension_host::{ExtensionInstance, ExtensionRegistry};
+use core_engine::domain::extension_host::{
+    ExtensionApplicationError, ExtensionCallError, ExtensionInstance, ExtensionRegistry,
+};
 use core_engine::domain::index::InvertedIndex;
 use core_engine::domain::mutation::compute_content_version;
 use core_engine::domain::workspace::ProjectWorkspace;
@@ -58,7 +61,7 @@ use core_engine::ports::inbound::{
     PerFileEditResult, WorkspaceApplyEditsError, WorkspaceApplyEditsErrorCode,
     WorkspaceApplyEditsRequest, WorkspaceApplyEditsResult,
 };
-use tempfile::tempdir;
+use tempfile::{TempDir, tempdir};
 
 /// Default timeout: long enough for cooperative extensions in CI.
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -242,47 +245,16 @@ fn production_tower_bin() -> PathBuf {
     process_binary::selected_binary("TOWER_PRODUCTION_BIN")
 }
 
-fn run_daemon_to_idle(binary: &Path, workspace: &Path) {
-    let output = Command::new(binary)
-        .arg("daemon")
-        .arg("--workspace-dir")
-        .arg(workspace)
-        .output()
-        .expect("run baseline daemon");
-    assert!(
-        output.status.success(),
-        "baseline daemon failed: {output:?}"
-    );
-    assert!(output.stdout.is_empty(), "daemon polluted stdout");
-}
-
-fn install_ast_extension(workspace: &Path) -> PathBuf {
-    let extension = workspace.join("extensions/ast");
+#[cfg(unix)]
+fn install_ast_extension(extensions: &Path) {
+    let extension = extensions.join("ast");
     fs::create_dir_all(&extension).unwrap();
     fs::copy(
         workspace_root().join("extensions/ast/extension.toml"),
         extension.join("extension.toml"),
     )
     .unwrap();
-    let binary = extension.join("ast_extension");
-    fs::copy(ast_extension_bin(), &binary).unwrap();
-    binary
-}
-
-fn spawn_ast_daemon(binary: &Path, workspace: &Path) -> DaemonChild {
-    DaemonChild(
-        Command::new(binary)
-            .arg("daemon")
-            .arg("--workspace-dir")
-            .arg(workspace)
-            .arg("--extensions-dir")
-            .arg(workspace.join("extensions"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn AST daemon"),
-    )
+    std::os::unix::fs::symlink(ast_extension_bin(), extension.join("ast_extension")).unwrap();
 }
 
 #[cfg(unix)]
@@ -383,17 +355,34 @@ fn repaired_files_reach_ast_once_after_parallel_startup() {
     )
     .unwrap();
     let tower = production_tower_bin();
-    run_daemon_to_idle(&tower, workspace.path());
+    // Keep discovery private across all three daemon lifetimes. Only the two
+    // Rust sources belong in the workspace reconciliation snapshot.
+    let extensions = tempdir().unwrap();
+    let mut command = Command::new(&tower);
+    command
+        .arg("daemon")
+        .arg("--workspace-dir")
+        .arg(workspace.path())
+        .arg("--extensions-dir")
+        .arg(extensions.path())
+        .stdin(Stdio::null());
+    let baseline = command.output().expect("run baseline daemon");
+    assert!(
+        baseline.status.success(),
+        "baseline daemon failed: {baseline:?}"
+    );
+    assert!(baseline.stdout.is_empty(), "daemon polluted stdout");
 
     fs::write(
         workspace.path().join("repaired.rs"),
         "pub fn repaired_parallel_startup_symbol() {}\n",
     )
     .unwrap();
-    install_ast_extension(workspace.path());
+    install_ast_extension(extensions.path());
+    command.stdout(Stdio::null()).stderr(Stdio::inherit());
 
     for _ in 0..2 {
-        let mut daemon = spawn_ast_daemon(&tower, workspace.path());
+        let mut daemon = DaemonChild(command.spawn().expect("spawn AST daemon"));
         let response = ast_symbol_search(workspace.path(), "repaired_parallel_startup_symbol");
         let rendered = response.to_string();
         assert_eq!(
@@ -739,6 +728,72 @@ fn hello_manifest(bin: &str) -> ExtensionManifest {
         events: EventsSection::default(),
         capabilities: CapabilitiesSection::default(),
     }
+}
+
+struct HelloProcessCapture {
+    _directory: TempDir,
+    stderr_path: PathBuf,
+    status_path: PathBuf,
+}
+
+fn supervise_hello(
+    mut manifest: ExtensionManifest,
+    hello_bin: &str,
+) -> (ExtensionManifest, HelloProcessCapture) {
+    let directory = TempDir::new().expect("create hello supervisor directory");
+    let script_path = directory.path().join("supervise-hello.sh");
+    let stderr_path = directory.path().join("hello.stderr");
+    let status_path = directory.path().join("hello.status");
+    fs::write(
+        &script_path,
+        r#"#!/bin/sh
+hello_bin=$1
+stderr_path=$2
+status_path=$3
+"$hello_bin" 2>"$stderr_path"
+status=$?
+printf '%s\n' "$status" >"$status_path"
+exit "$status"
+"#,
+    )
+    .expect("write hello supervisor");
+
+    manifest.command = vec![
+        "/bin/sh".to_owned(),
+        script_path.to_string_lossy().into_owned(),
+        hello_bin.to_owned(),
+        stderr_path.to_string_lossy().into_owned(),
+        status_path.to_string_lossy().into_owned(),
+    ];
+
+    (
+        manifest,
+        HelloProcessCapture {
+            _directory: directory,
+            stderr_path,
+            status_path,
+        },
+    )
+}
+
+fn shutdown_and_assert_clean(adapter: &mut dyn ExtensionInstance, capture: &HelloProcessCapture) {
+    adapter.shutdown();
+    assert!(
+        capture.status_path.is_file(),
+        "hello supervisor must record the extension exit status"
+    );
+    assert!(
+        capture.stderr_path.is_file(),
+        "hello supervisor must capture extension stderr"
+    );
+    assert_eq!(
+        fs::read_to_string(&capture.status_path).expect("read hello exit status"),
+        "0\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&capture.stderr_path).expect("read hello stderr"),
+        ""
+    );
 }
 
 // ── Rust source fixture ───────────────────────────────────────────────────────
@@ -2036,12 +2091,10 @@ fn un1_malformed_rust_file_does_not_crash_extension() {
 // AC4 / U4: hello extension — lazy greet tool
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// AC4/U4: Given the `hello_extension`, When `greet` is invoked, Then it
-/// returns a greeting; it is launched lazily on that first call.
 #[test]
-fn ac4_hello_extension_greet_returns_greeting() {
+fn greeting_includes_supplied_name() {
     let bin = hello_extension_bin();
-    let manifest = hello_manifest(&bin);
+    let (manifest, capture) = supervise_hello(hello_manifest(&bin), &bin);
     let deps = make_deps(InMemoryFs::new());
 
     let mut adapter =
@@ -2055,16 +2108,11 @@ fn ac4_hello_extension_greet_returns_greeting() {
         )
         .expect("greet must succeed");
 
-    let result_str = result.to_string();
-    assert!(
-        result_str.contains("Tower"),
-        "greet must include the name, got: {result_str}"
+    assert_eq!(
+        result,
+        serde_json::Value::String("Hello, Tower!".to_owned())
     );
-    assert!(
-        result_str.contains("Hello"),
-        "greet must say Hello, got: {result_str}"
-    );
-    adapter.shutdown();
+    shutdown_and_assert_clean(adapter.as_mut(), &capture);
 }
 
 #[test]
@@ -2088,11 +2136,10 @@ fn hello_public_request_uses_unlimited_host_budget() {
     adapter.shutdown();
 }
 
-/// AC4: hello extension declares a single `greet` tool, no events.
 #[test]
-fn ac4_hello_extension_declares_greet_no_events() {
+fn hello_extension_declares_greet_without_events() {
     let bin = hello_extension_bin();
-    let manifest = hello_manifest(&bin);
+    let (manifest, capture) = supervise_hello(hello_manifest(&bin), &bin);
     let deps = make_deps(InMemoryFs::new());
 
     let mut adapter =
@@ -2109,14 +2156,13 @@ fn ac4_hello_extension_declares_greet_no_events() {
         "hello must not subscribe to events (lazy, U4), got: {:?}",
         m.events.subscribe
     );
-    adapter.shutdown();
+    shutdown_and_assert_clean(adapter.as_mut(), &capture);
 }
 
-/// AC4: hello with no name parameter returns a default greeting.
 #[test]
-fn ac4_hello_greet_default_name() {
+fn greeting_defaults_to_world() {
     let bin = hello_extension_bin();
-    let manifest = hello_manifest(&bin);
+    let (manifest, capture) = supervise_hello(hello_manifest(&bin), &bin);
     let deps = make_deps(InMemoryFs::new());
 
     let mut adapter =
@@ -2130,17 +2176,151 @@ fn ac4_hello_greet_default_name() {
         )
         .expect("greet with no name must succeed");
 
-    let result_str = result.to_string();
-    assert!(
-        result_str.contains("Hello"),
-        "default greet must say Hello, got: {result_str}"
+    assert_eq!(
+        result,
+        serde_json::Value::String("Hello, World!".to_owned())
     );
-    // Default is "World"
-    assert!(
-        result_str.contains("World"),
-        "default greet must use 'World' as name, got: {result_str}"
+    shutdown_and_assert_clean(adapter.as_mut(), &capture);
+}
+
+#[test]
+fn invalid_greeting_params_return_invalid_params_without_stopping_process() {
+    let bin = hello_extension_bin();
+    let (manifest, capture) = supervise_hello(hello_manifest(&bin), &bin);
+    let mut adapter =
+        SidecarHostAdapter::spawn(manifest, make_deps(InMemoryFs::new()), TEST_TIMEOUT, None)
+            .expect("hello must spawn");
+
+    let invalid_results = [
+        serde_json::json!({"name": false}),
+        serde_json::json!({"unknown": "field"}),
+    ]
+    .map(|params| adapter.call_tool("greet", params, &core_engine::domain::NeverCancelled));
+    let recovery = adapter.call_tool(
+        "greet",
+        serde_json::json!({"name": "Tower"}),
+        &core_engine::domain::NeverCancelled,
     );
-    adapter.shutdown();
+    shutdown_and_assert_clean(adapter.as_mut(), &capture);
+
+    for result in invalid_results {
+        let error = result.expect_err("invalid greeting parameters must be rejected");
+        assert_eq!(
+            error,
+            ExtensionCallError::Application(ExtensionApplicationError {
+                code: -32_602,
+                message: "Invalid params".to_owned(),
+                data: None,
+            })
+        );
+    }
+
+    assert_eq!(
+        recovery.expect("hello must remain available after invalid parameters"),
+        serde_json::Value::String("Hello, Tower!".to_owned())
+    );
+}
+
+#[test]
+fn hello_run_failure_emits_fixed_stderr_and_exits_nonzero() {
+    let mut child = Command::new(hello_extension_bin())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hello extension");
+    child
+        .stdin
+        .take()
+        .expect("hello stdin")
+        .write_all(&[0xff, b'\n'])
+        .expect("write invalid UTF-8 to hello");
+
+    let output = child.wait_with_output().expect("wait for hello failure");
+
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"hello extension failed\n");
+}
+
+fn discover_hello_with_invalid_sibling(root: &Path) -> ExtensionManifest {
+    let hello_dir = root.join("hello");
+    fs::create_dir(&hello_dir).expect("create hello discovery directory");
+    fs::copy(
+        workspace_root().join("extensions/hello/extension.toml"),
+        hello_dir.join("extension.toml"),
+    )
+    .expect("copy shipped hello manifest");
+
+    let invalid_dir = root.join("invalid-sibling");
+    fs::create_dir(&invalid_dir).expect("create invalid sibling directory");
+    let invalid_manifest_path = invalid_dir.join("extension.toml");
+    fs::write(
+        &invalid_manifest_path,
+        r#"name = "invalid-sibling"
+version = "0.1.0"
+command = ["/nonexistent/invalid-sibling"]
+activation = "lazy"
+
+[[tools]]
+name = "invalid_tool"
+description = "Invalid schema fixture"
+schema_json = "[]"
+"#,
+    )
+    .expect("write invalid sibling manifest");
+
+    let mut errors = Vec::new();
+    let mut discovered = read_manifests_from_dir(root, &mut errors);
+    assert_eq!(errors.len(), 1);
+    let (extension_dir, error) = &errors[0];
+    assert_eq!(extension_dir, &invalid_dir);
+    assert!(matches!(
+        error,
+        ManifestLoadError::InvalidDeclaration {
+            path,
+            source: ManifestValidationError::InvalidInputSchema { name },
+        } if path == &invalid_manifest_path && name == "invalid_tool"
+    ));
+
+    assert_eq!(discovered.len(), 1);
+    let (discovered_dir, manifest) = discovered.pop().expect("hello must be admitted");
+    assert_eq!(discovered_dir, hello_dir);
+    assert_eq!(manifest.name, "hello");
+    assert_eq!(manifest.tools.len(), 1);
+    assert_eq!(manifest.tools[0].name, "greet");
+    assert_eq!(manifest.events, EventsSection::default());
+    assert_eq!(manifest.capabilities, CapabilitiesSection::default());
+    manifest
+}
+
+fn assert_hello_metadata_matches(discovered: &ExtensionManifest, initialized: &ExtensionManifest) {
+    assert_eq!(initialized.tools.len(), 1);
+    let expected = &discovered.tools[0];
+    let actual = &initialized.tools[0];
+    assert_eq!(actual.name, expected.name);
+    assert_eq!(actual.description, expected.description);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&actual.schema_json)
+            .expect("initialized hello schema must be JSON"),
+        serde_json::from_str::<serde_json::Value>(&expected.schema_json)
+            .expect("discovered hello schema must be JSON")
+    );
+    assert_eq!(initialized.events, discovered.events);
+    assert_eq!(initialized.capabilities, discovered.capabilities);
+}
+
+#[test]
+fn hello_discovery_and_initialization_metadata_match_exactly() {
+    let discovery_root = TempDir::new().expect("create hello discovery root");
+    let discovered = discover_hello_with_invalid_sibling(discovery_root.path());
+    let (manifest, capture) = supervise_hello(discovered.clone(), &hello_extension_bin());
+    let mut adapter =
+        SidecarHostAdapter::spawn(manifest, make_deps(InMemoryFs::new()), TEST_TIMEOUT, None)
+            .expect("admitted hello must initialize");
+    let initialized = adapter.manifest().clone();
+    shutdown_and_assert_clean(adapter.as_mut(), &capture);
+    assert_hello_metadata_matches(&discovered, &initialized);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

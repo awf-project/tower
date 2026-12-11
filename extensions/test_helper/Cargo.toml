@@ -12,6 +12,11 @@ description = "Minimal test-only sidecar extension binary for spec 23 integratio
 name = "test_helper_extension"
 path = "src/main.rs"
 
+[[bin]]
+name = "sdk_protocol_fixture"
+path = "src/sdk_main.rs"
+
 [dependencies]
+extension_sdk = { path = "../../crates/extension_sdk" }
 extension_protocol = { path = "../../crates/extension_protocol" }
 serde_json = "1"

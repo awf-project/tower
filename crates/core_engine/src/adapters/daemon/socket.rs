@@ -56,7 +56,17 @@ pub enum OwnerLiveness {
 pub struct WorkspaceDaemonOwner {
     workspace_root: PathBuf,
     generation: u64,
-    _lock: std::fs::File,
+    _lock: OwnerLock,
+}
+
+#[derive(Debug)]
+struct OwnerLock(std::fs::File);
+
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        // A fork can retain the open file description even after we close our copy.
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
 }
 
 impl WorkspaceDaemonOwner {
@@ -79,6 +89,13 @@ impl WorkspaceDaemonOwner {
                     OwnershipError::Lock(error)
                 }
             })?;
+        Self::acquire_with_lock_file(workspace_root, lock)
+    }
+
+    fn acquire_with_lock_file(
+        workspace_root: &Path,
+        lock: std::fs::File,
+    ) -> Result<Self, OwnershipError> {
         match rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
             Err(error) if error == rustix::io::Errno::WOULDBLOCK => {
@@ -91,6 +108,7 @@ impl WorkspaceDaemonOwner {
             }
         }
 
+        let lock = OwnerLock(lock);
         protect_or_remove_existing_socket(workspace_root)?;
 
         let metadata_path = owner_metadata_path(workspace_root);
@@ -115,12 +133,6 @@ impl WorkspaceDaemonOwner {
     #[must_use]
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
-    }
-}
-
-impl Drop for WorkspaceDaemonOwner {
-    fn drop(&mut self) {
-        let _ = rustix::fs::flock(&self._lock, rustix::fs::FlockOperation::Unlock);
     }
 }
 
@@ -494,6 +506,41 @@ mod tests {
         let owner = WorkspaceDaemonOwner::acquire(dir.path())
             .expect("retained probe descriptor must not retain the lock");
         drop(owner);
+        drop(retained);
+    }
+
+    #[test]
+    fn failed_publication_unlocks_even_when_another_descriptor_retains_the_file() {
+        use super::{OwnershipError, WorkspaceDaemonOwner, owner_lock_path, owner_metadata_path};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = WorkspaceDaemonOwner::acquire(root).unwrap();
+        let generation = first.generation();
+        drop(first);
+
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(owner_lock_path(root))
+            .unwrap();
+        // Simulate the open file description a concurrently forked child retains.
+        let retained = lock.try_clone().unwrap();
+        let temporary = root.join(".tower/daemon.owner.tmp");
+        std::fs::create_dir(&temporary).unwrap();
+        assert!(matches!(
+            WorkspaceDaemonOwner::acquire_with_lock_file(root, lock),
+            Err(OwnershipError::Metadata(_))
+        ));
+        assert_eq!(
+            read_generation(&owner_metadata_path(root)).unwrap(),
+            generation
+        );
+
+        std::fs::remove_dir(temporary).unwrap();
+        let successor =
+            WorkspaceDaemonOwner::acquire(root).expect("recover while duplicate is open");
+        assert_eq!(successor.generation(), generation + 1);
         drop(retained);
     }
 

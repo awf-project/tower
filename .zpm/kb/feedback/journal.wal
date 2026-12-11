@@ -486,3 +486,5 @@
 {"ts":1795556544,"op":"assert","clause":"trigger(gdb_real_launch_state_test, 'extensions/debug/src/', directory)"}
 {"ts":1795889442,"op":"retractall","clause":"rule(native_tool_docs_sync, _, _, _, _)"}
 {"ts":1795889442,"op":"assert","clause":"rule(native_tool_docs_sync, review, 'Update the README quick-start examples and the Getting Started and MCP Tool Reference pages in the shared Tower documentation whenever a native tower_* MCP tool is added or removed.', medium, 'Tower documentation migration')"}
+{"ts":1797010376,"op":"assert","clause":"rule('extension_discovery_validates_manifest_before_advertising',architecture,'Always apply canonical extension manifest validation at discovery and registry boundaries before advertising tools; preserve valid sibling extensions when one declaration is invalid.',high,'implement')"}
+{"ts":1797010376,"op":"assert","clause":"trigger('extension_discovery_validates_manifest_before_advertising','crates/core_engine/src/adapters/extension/discovery.rs',file)"}
