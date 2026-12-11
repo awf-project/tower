@@ -2233,7 +2233,8 @@ fn validate_extension_configuration(config: &ExtensionConfig) -> Result<(), Conf
 ///
 /// Seeds one formatter per language in the common stack. `filter` tools read
 /// stdin / write stdout; `{path}` (when present, e.g. prettier's
-/// `--stdin-filepath`) is substituted with the file path. `inplace` tools
+/// `--stdin-filepath`) is substituted with the file path, and `{rust_edition}`
+/// with the edition of the file's crate, as `cargo fmt` does. `inplace` tools
 /// rewrite a host-managed temp copy. A tool whose executable is not installed
 /// degrades to a silent no-op, so seeding all of them is safe.
 pub const DEFAULT_CONFIG: &str = "\
@@ -2249,7 +2250,7 @@ disabled = []
 # Uninstalled tools are skipped, so you can safely keep entries you do not use.
 
 [formatter.tools.rustfmt]
-argv = [\"rustfmt\", \"--edition\", \"2021\"]
+argv = [\"rustfmt\", \"--edition\", \"{rust_edition}\"]
 extensions = [\"rs\"]
 
 [formatter.tools.gofmt]
@@ -3418,7 +3419,7 @@ path = "../library-src"
             (
                 "rustfmt",
                 FormatterMode::Filter,
-                &["rustfmt", "--edition", "2021"][..],
+                &["rustfmt", "--edition", "{rust_edition}"][..],
                 &["rs"][..],
             ),
             ("gofmt", FormatterMode::Filter, &["gofmt"][..], &["go"][..]),

@@ -31,6 +31,7 @@
 //! `Arc<Mutex<HashMap<String, ()>>>` — a stdlib-only type.
 
 pub mod format_queue;
+pub mod rust_edition;
 pub mod worker;
 
 pub use format_queue::{EnqueueResult, FormatQueue, FormatQueuePort, NoOpFormatQueue};

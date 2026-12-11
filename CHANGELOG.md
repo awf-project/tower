@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The rustfmt formatter seeded by `tower init` formats each file with the edition of its crate, read from `Cargo.toml` as `cargo fmt` does, instead of always using the 2021 edition. Formatter arguments can use the `{rust_edition}` placeholder.
+
 ## [0.1.8] - 2026-12-04
 
 ## [0.1.7] - 2026-12-04

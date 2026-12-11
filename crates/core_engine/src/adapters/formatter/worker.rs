@@ -3,7 +3,8 @@
 //! # Filter contract (default)
 //!
 //! The tool reads the file bytes from stdin and writes formatted output to
-//! stdout. Example: `rustfmt --edition 2021`.
+//! stdout. Example: `rustfmt --edition {rust_edition}`, where `{rust_edition}`
+//! is substituted with the edition of the crate that owns the file.
 //!
 //! # Inplace contract
 //!
@@ -36,6 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::adapters::config::{FormatterConfig, FormatterMode};
+use crate::adapters::formatter::rust_edition::{RUST_EDITION_PLACEHOLDER, rust_edition_for};
 use crate::adapters::fs::durable_write;
 use crate::adapters::process::{
     ProcessError, ProcessOutcome, ProcessRequest, TerminationStatus, run_supervised_process,
@@ -185,7 +187,8 @@ impl FormatWorker {
         let cwd = Path::new(abs_path)
             .parent()
             .unwrap_or_else(|| Path::new("."));
-        let substituted = substitute_path(argv, abs_path);
+        let argv = substitute_rust_edition(argv, Path::new(abs_path));
+        let substituted = substitute_path(&argv, abs_path);
         let out = match run_filter_command(&substituted, &bytes, cwd, timeout) {
             Ok(o) => o,
             Err(e) => {
@@ -255,7 +258,8 @@ impl FormatWorker {
         }
 
         // Step 3: build substituted argv, run command.
-        let substituted = substitute_path(argv, &tmp_path_str);
+        let argv = substitute_rust_edition(argv, file_path);
+        let substituted = substitute_path(&argv, &tmp_path_str);
 
         let cwd = dir;
         let ok = match run_inplace_command(&substituted, cwd, timeout) {
@@ -350,6 +354,22 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 fn substitute_path(argv: &[String], value: &str) -> Vec<String> {
     argv.iter()
         .map(|arg| arg.replace("{path}", value))
+        .collect()
+}
+
+/// Substitute `{rust_edition}` with the edition of the crate that owns `source`.
+///
+/// The manifest is only read when an argument contains the placeholder.
+fn substitute_rust_edition(argv: &[String], source: &Path) -> Vec<String> {
+    if !argv
+        .iter()
+        .any(|arg| arg.contains(RUST_EDITION_PLACEHOLDER))
+    {
+        return argv.to_vec();
+    }
+    let edition = rust_edition_for(source);
+    argv.iter()
+        .map(|arg| arg.replace(RUST_EDITION_PLACEHOLDER, &edition))
         .collect()
 }
 
@@ -868,6 +888,25 @@ mod tests {
             "2021".to_string(),
         ];
         assert_eq!(substitute_path(&argv, "/ws/x.rs"), argv);
+    }
+
+    #[test]
+    fn substitute_rust_edition_uses_the_crate_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let argv = vec![
+            "rustfmt".to_string(),
+            "--edition".to_string(),
+            "{rust_edition}".to_string(),
+        ];
+        assert_eq!(
+            substitute_rust_edition(&argv, &tmp.path().join("src/main.rs")),
+            vec!["rustfmt", "--edition", "2024"]
+        );
     }
 
     // ── RED-2 → GREEN-2: filter-mode job formats a file atomically ─────────────
