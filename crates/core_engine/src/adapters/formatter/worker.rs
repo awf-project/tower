@@ -187,7 +187,7 @@ impl FormatWorker {
         let cwd = Path::new(abs_path)
             .parent()
             .unwrap_or_else(|| Path::new("."));
-        let argv = substitute_rust_edition(argv, Path::new(abs_path));
+        let argv = substitute_rust_edition(argv, Path::new(abs_path), &self.workspace_root);
         let substituted = substitute_path(&argv, abs_path);
         let out = match run_filter_command(&substituted, &bytes, cwd, timeout) {
             Ok(o) => o,
@@ -258,7 +258,7 @@ impl FormatWorker {
         }
 
         // Step 3: build substituted argv, run command.
-        let argv = substitute_rust_edition(argv, file_path);
+        let argv = substitute_rust_edition(argv, file_path, &self.workspace_root);
         let substituted = substitute_path(&argv, &tmp_path_str);
 
         let cwd = dir;
@@ -357,17 +357,18 @@ fn substitute_path(argv: &[String], value: &str) -> Vec<String> {
         .collect()
 }
 
-/// Substitute `{rust_edition}` with the edition of the crate that owns `source`.
+/// Substitute `{rust_edition}` with the edition `cargo fmt` would use for
+/// `source` (see [`rust_edition_for`]).
 ///
-/// The manifest is only read when an argument contains the placeholder.
-fn substitute_rust_edition(argv: &[String], source: &Path) -> Vec<String> {
+/// Cargo is only consulted when an argument contains the placeholder.
+fn substitute_rust_edition(argv: &[String], source: &Path, workspace_root: &Path) -> Vec<String> {
     if !argv
         .iter()
         .any(|arg| arg.contains(RUST_EDITION_PLACEHOLDER))
     {
         return argv.to_vec();
     }
-    let edition = rust_edition_for(source);
+    let edition = rust_edition_for(source, workspace_root);
     argv.iter()
         .map(|arg| arg.replace(RUST_EDITION_PLACEHOLDER, &edition))
         .collect()
@@ -904,7 +905,7 @@ mod tests {
             "{rust_edition}".to_string(),
         ];
         assert_eq!(
-            substitute_rust_edition(&argv, &tmp.path().join("src/main.rs")),
+            substitute_rust_edition(&argv, &tmp.path().join("src/main.rs"), tmp.path()),
             vec!["rustfmt", "--edition", "2024"]
         );
     }
