@@ -11,8 +11,41 @@ use crate::ports::{
 
 pub const TOWERIGNORE_FILE_NAME: &str = ".towerignore";
 
+/// The ignore file that stands in for an absent `.towerignore`.
+///
+/// Only read by a workspace that opts in with `[index] gitignore_fallback = true`.
+/// A fresh clone has a `.gitignore` and never a `.towerignore`, so an opted-in
+/// workspace stops indexing the `vendor/`, `target/` and `build/` that its
+/// repository already excludes.
+const GITIGNORE_FILE_NAME: &str = ".gitignore";
+
+/// Whether an opted-in workspace read the `.gitignore` in place of the
+/// `.towerignore` it does not have.
+///
+/// The policy runs on hot paths (once per scan, per watcher start, per MCP tool
+/// call) where the engine configuration is out of reach, so it reads the one
+/// section it needs, from the user-level file and the workspace file alike.
+/// An unreadable or malformed file reads as "off": the workspace still indexes,
+/// and the engine reports the broken configuration on its own.
+fn gitignore_fallback_enabled(root: &Path) -> bool {
+    crate::adapters::config::index_config(root).gitignore_fallback
+}
+
+/// The ignore file names a directory contributes, first match wins.
+///
+/// `.towerignore` stays authoritative: a workspace with one never reads git
+/// rules, even when the fallback is turned on.
+fn ignore_file_names(root: &Path, gitignore_fallback: bool) -> &'static [&'static str] {
+    if !gitignore_fallback || root.join(TOWERIGNORE_FILE_NAME).is_file() {
+        &[TOWERIGNORE_FILE_NAME]
+    } else {
+        &[GITIGNORE_FILE_NAME]
+    }
+}
+
 pub struct WorkspacePathExclusion {
     root: PathBuf,
+    gitignore_fallback: bool,
 }
 
 impl WorkspacePathExclusion {
@@ -23,7 +56,11 @@ impl WorkspacePathExclusion {
         if !root.is_dir() {
             return Err(PathExclusionError::PolicyEvaluation);
         }
-        Ok(Self { root })
+        let gitignore_fallback = gitignore_fallback_enabled(&root);
+        Ok(Self {
+            root,
+            gitignore_fallback,
+        })
     }
 
     pub(crate) fn walker(root: &Path) -> Walk {
@@ -38,8 +75,10 @@ impl WorkspacePathExclusion {
             .git_ignore(false)
             .git_exclude(false)
             .git_global(false)
-            .add_custom_ignore_filename(TOWERIGNORE_FILE_NAME)
             .hidden(true);
+        for name in ignore_file_names(root, gitignore_fallback_enabled(root)) {
+            builder.add_custom_ignore_filename(name);
+        }
         builder
     }
 
@@ -83,25 +122,30 @@ impl WorkspacePathExclusion {
 
         let mut directory = self.root.clone();
         let mut result = Match::None;
-        result = match_ignore_file(&directory, candidate, is_dir, result)?;
+        let names = ignore_file_names(&self.root, self.gitignore_fallback);
+        result = match_ignore_file(names, &directory, candidate, is_dir, result)?;
         for component in relative_parent.components() {
             directory.push(component);
-            result = match_ignore_file(&directory, candidate, is_dir, result)?;
+            result = match_ignore_file(names, &directory, candidate, is_dir, result)?;
         }
         Ok(result)
     }
 }
 
 fn match_ignore_file(
+    ignore_file_names: &[&'static str],
     directory: &Path,
     candidate: &Path,
     is_dir: bool,
     previous: Match<()>,
 ) -> Result<Match<()>, PathExclusionError> {
-    let ignore_file = directory.join(TOWERIGNORE_FILE_NAME);
-    if !ignore_file.is_file() {
+    let Some(ignore_file) = ignore_file_names
+        .iter()
+        .map(|name| directory.join(name))
+        .find(|path| path.is_file())
+    else {
         return Ok(previous);
-    }
+    };
     let mut builder = GitignoreBuilder::new(directory);
     if builder.add(ignore_file).is_some() {
         return Err(PathExclusionError::PolicyEvaluation);

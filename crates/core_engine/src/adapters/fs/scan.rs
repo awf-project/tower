@@ -932,7 +932,9 @@ pub fn warn_if_towerignore_absent(root: &Path) {
     if !root.join(TOWERIGNORE_FILE_NAME).exists() {
         eprintln!(
             "tower: warning — no {TOWERIGNORE_FILE_NAME} found at {}; \
-             indexing all non-hidden files. Run `tower init` to scaffold one.",
+             indexing every non-hidden file. \
+             Run `tower init` to scaffold one, or set `[index] gitignore_fallback = true` \
+             in .tower/config.toml to follow the repository's .gitignore.",
             root.display()
         );
     }

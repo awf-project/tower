@@ -493,9 +493,13 @@ mod scan_integration {
         );
     }
 
-    /// Absent `.towerignore`: indexing proceeds normally — all non-hidden files
-    /// are indexed (everything except .git/ and hidden files). The scan emits a
-    /// one-time warning via eprintln (behaviour asserted: files still indexed).
+    /// Absent `.towerignore` and absent `.gitignore`: indexing proceeds normally —
+    /// all non-hidden files are indexed (everything except .git/ and hidden
+    /// files). The scan emits a one-time warning via eprintln (behaviour
+    /// asserted: files still indexed). See
+    /// `gitignore_fallback_stays_off_without_the_setting` for the default with a
+    /// `.gitignore` present, and `gitignore_fallback_indexes_what_git_excludes`
+    /// for the opt-in.
     #[test]
     fn scan_without_towerignore_indexes_all_non_hidden_files() {
         let workspace_dir = TempDir::new().unwrap();
@@ -528,6 +532,130 @@ mod scan_integration {
         assert!(
             paths.iter().any(|p| p.contains("target")),
             "target/ must be indexed (no .towerignore); got {paths:?}"
+        );
+    }
+
+    /// The fallback is off until the workspace asks for it: a `.gitignore`
+    /// present with no `[index] gitignore_fallback` leaves the walk unchanged.
+    #[test]
+    fn gitignore_fallback_stays_off_without_the_setting() {
+        let workspace_dir = TempDir::new().unwrap();
+        let db_dir = TempDir::new().unwrap();
+
+        write_file(workspace_dir.path(), ".gitignore", b"target/\n");
+        write_file(workspace_dir.path(), "src/main.rs", b"fn main() {}");
+        write_file(workspace_dir.path(), "target/debug/mybin", b"binary");
+
+        let policy = WorkspacePathExclusion::new(workspace_dir.path().to_path_buf()).unwrap();
+        let (mut storage, mut workspace, mut index) = open_storage(db_dir.path());
+        let report = scan(
+            workspace_dir.path(),
+            &mut storage,
+            &mut workspace,
+            &mut index,
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.indexed, 2,
+            "an unset gitignore_fallback must leave the walk unchanged; {report:?}"
+        );
+        let blocked = policy
+            .classify(&RelativePath::new("target/debug/mybin"))
+            .unwrap();
+        assert_eq!(
+            blocked,
+            PathExclusionDecision::Allowed,
+            "the policy must agree with the walk and keep target/ reachable"
+        );
+    }
+
+    /// With `[index] gitignore_fallback = true` and no `.towerignore`, the
+    /// repository's `.gitignore` rules stand in. A fresh clone always has the
+    /// latter and never the former, so this is the setting that keeps a checkout
+    /// from indexing the build output git already excludes.
+    #[test]
+    fn gitignore_fallback_indexes_what_git_excludes() {
+        let workspace_dir = TempDir::new().unwrap();
+        let db_dir = TempDir::new().unwrap();
+
+        write_file(
+            workspace_dir.path(),
+            ".tower/config.toml",
+            b"[index]\ngitignore_fallback = true\n",
+        );
+        write_file(workspace_dir.path(), ".gitignore", b"target/\n");
+        write_file(workspace_dir.path(), "src/main.rs", b"fn main() {}");
+        write_file(workspace_dir.path(), "target/debug/mybin", b"binary");
+
+        let policy = WorkspacePathExclusion::new(workspace_dir.path().to_path_buf()).unwrap();
+        let (mut storage, mut workspace, mut index) = open_storage(db_dir.path());
+        let report = scan(
+            workspace_dir.path(),
+            &mut storage,
+            &mut workspace,
+            &mut index,
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.indexed, 1,
+            "only src/main.rs when .gitignore excludes target/; {report:?}"
+        );
+        let snapshot = workspace.snapshot();
+        let paths: Vec<&str> = snapshot.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(
+            !paths.iter().any(|p| p.contains("target")),
+            "no target/ paths must be indexed; got {paths:?}"
+        );
+
+        for (candidate, expected) in [("target/debug/mybin", false), ("src/main.rs", true)] {
+            let allowed = policy.classify(&RelativePath::new(candidate)).unwrap()
+                == PathExclusionDecision::Allowed;
+            assert_eq!(allowed, expected, "policy verdict for {candidate}");
+        }
+    }
+
+    /// A `.towerignore` wins over the repository's `.gitignore`, even with the
+    /// fallback on: once the workspace states its own rules, git rules are not
+    /// consulted at all.
+    #[test]
+    fn towerignore_wins_over_gitignore_when_both_exist() {
+        let workspace_dir = TempDir::new().unwrap();
+        let db_dir = TempDir::new().unwrap();
+
+        write_file(
+            workspace_dir.path(),
+            ".tower/config.toml",
+            b"[index]\ngitignore_fallback = true\n",
+        );
+        write_file(workspace_dir.path(), ".towerignore", b"generated/\n");
+        write_file(workspace_dir.path(), ".gitignore", b"src/\n");
+        write_file(workspace_dir.path(), "src/main.rs", b"fn main() {}");
+        write_file(workspace_dir.path(), "generated/out.rs", b"generated");
+
+        let (mut storage, mut workspace, mut index) = open_storage(db_dir.path());
+        let report = scan(
+            workspace_dir.path(),
+            &mut storage,
+            &mut workspace,
+            &mut index,
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.indexed, 1,
+            "only src/main.rs, and no generated/; {report:?}"
+        );
+        let snapshot = workspace.snapshot();
+        let paths: Vec<&str> = snapshot.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(
+            paths.iter().any(|p| p.ends_with("src/main.rs")),
+            ".gitignore must not exclude src/ while .towerignore exists; got {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("generated")),
+            ".towerignore must exclude generated/; got {paths:?}"
         );
     }
 

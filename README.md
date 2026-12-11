@@ -90,6 +90,11 @@ prevents startup and requires manual migration. `tower init` never overwrites an
 existing configuration or ignore file; see
 [Configuration](https://docs.awf-project.ai/tower/user-guide/workspace-configuration/) for the schema and migration steps.
 
+A workspace configuration is not the only source. Tower also reads a user-level file,
+`$XDG_CONFIG_HOME/tower/config.toml` (`~/.config/tower/config.toml` when the variable is unset), so a
+default set once applies to every workspace. A key present in both files takes the workspace value, and
+tables merge key by key. Unknown keys are rejected in either file.
+
 Tower does not impose a finite duration limit on operations by default. Configure an explicit
 positive timeout when a bounded operation is required; shutdown, cancellation, crash detection,
 and child-process cleanup safeguards remain bounded independently. See
@@ -98,6 +103,9 @@ you relied on a previous implicit limit.
 
 Secrets and generated output should be excluded in `.towerignore` before exposing a workspace to an
 agent. If `.towerignore` is missing, Tower warns and indexes all non-hidden files except `.git/`.
+To follow the repository's `.gitignore` instead, set `[index] gitignore_fallback = true` in
+`.tower/config.toml`, or in the user-level file to make it the default everywhere; a `.towerignore`
+still wins when both exist.
 
 ### Connect an MCP Client
 

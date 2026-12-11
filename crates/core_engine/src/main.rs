@@ -101,8 +101,11 @@ fn main() {
 /// Handle `tower init`: scaffold a default `.towerignore` and `.tower/config.toml`
 /// at the workspace root.
 ///
-/// tower's file walker is authoritative and independent of git: it consults only
-/// `.towerignore` (never `.gitignore`). `tower init` writes a sensible default.
+/// tower's file walker reads `.towerignore` and, when a workspace sets
+/// `[index] gitignore_fallback = true` in `.tower/config.toml` and has no
+/// `.towerignore`, the repository's `.gitignore` instead (see
+/// `ignore_file_names` in `adapters/fs/path_exclusion.rs`). `tower init`
+/// writes a sensible default `.towerignore`, which makes that setting moot.
 /// It refuses to overwrite an existing `.towerignore` (returns an error; the
 /// caller exits non-zero) so user edits are never clobbered. The `config.toml`
 /// seed (default formatter tools) is best-effort: a pre-existing config is left
