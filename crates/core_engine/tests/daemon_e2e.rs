@@ -6639,3 +6639,65 @@ async fn stop_lsp_daemon(
     let status = daemon.wait_and_disarm();
     assert!(status.success(), "daemon exited with {status}");
 }
+
+#[test]
+fn user_level_towerignore_applies_to_every_workspace() {
+    let binary = selected_production_binary();
+    let fixture = tempdir().unwrap();
+    let workspace = fixture.path();
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::create_dir_all(workspace.join("node_modules/pkg")).unwrap();
+    fs::write(workspace.join("src/main.rs"), "fn main() {}").unwrap();
+    fs::write(workspace.join("node_modules/pkg/index.js"), "export {}").unwrap();
+    fs::write(workspace.join("debug.log"), "log").unwrap();
+    let user_config = workspace.join("xdg-config/tower");
+    fs::create_dir_all(&user_config).unwrap();
+    fs::write(user_config.join(".towerignore"), "node_modules/\n*.log\n").unwrap();
+    let empty_extensions = workspace.join("empty-extensions");
+    fs::create_dir_all(&empty_extensions).unwrap();
+
+    let mut daemon = Command::new(&binary)
+        .arg("daemon")
+        .arg("--workspace-dir")
+        .arg(workspace)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", workspace)
+        .env("XDG_CONFIG_HOME", workspace.join("xdg-config"))
+        .env("XDG_DATA_HOME", workspace.join("xdg-data"))
+        .env("TOWER_EXTENSIONS_DIR", &empty_extensions)
+        .env("TOWER_TEST_USER_TOWERIGNORE", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start daemon with user-level towerignore");
+
+    let mut observed = Err("daemon inventory was not queried".to_owned());
+    wait_until(Duration::from_secs(30), || {
+        if daemon.try_wait().unwrap().is_some() {
+            return true;
+        }
+        if !socket_path(workspace).exists() {
+            return false;
+        }
+        observed = indexed_paths_through_mcp(workspace);
+        observed
+            .as_ref()
+            .is_ok_and(|paths| paths == &vec!["src/main.rs".to_owned()])
+    });
+    assert_eq!(
+        observed.expect("query indexed paths through MCP"),
+        vec!["src/main.rs".to_owned()],
+        "the user-level towerignore must exclude node_modules and ignored log files"
+    );
+
+    let shutdown = run_production(&binary, workspace, "shutdown");
+    assert!(shutdown.status.success(), "shutdown failed: {shutdown:?}");
+    let output = daemon.wait_with_output().unwrap();
+    assert!(output.status.success(), "daemon failed: {output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("no .towerignore found"),
+        "a user-level towerignore must suppress the missing workspace file warning: {stderr}"
+    );
+}

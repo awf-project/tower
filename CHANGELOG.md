@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A user-level `.towerignore` supplies ignore rules for every workspace: `$XDG_CONFIG_HOME/tower/.towerignore`, else `~/.config/tower/.towerignore`. A workspace `.towerignore` overrides those rules, including with `!` negation. When the user file exists, Tower no longer warns about a missing workspace `.towerignore`.
+
 ## [0.1.10] - 2026-12-14
 
 ## [0.1.9] - 2026-12-14

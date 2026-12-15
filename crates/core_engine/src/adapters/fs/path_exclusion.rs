@@ -1,8 +1,9 @@
 use std::path::{Component, Path, PathBuf};
 
-use ignore::gitignore::GitignoreBuilder;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{Match, Walk, WalkBuilder};
 
+use crate::adapters::config::user_towerignore_path;
 use crate::domain::RelativePath;
 use crate::domain::mutation::is_tmp_artifact;
 use crate::ports::{
@@ -13,17 +14,31 @@ pub const TOWERIGNORE_FILE_NAME: &str = ".towerignore";
 
 pub struct WorkspacePathExclusion {
     root: PathBuf,
+    user_ignore: Option<Gitignore>,
 }
 
 impl WorkspacePathExclusion {
     pub fn new(root: PathBuf) -> Result<Self, PathExclusionError> {
+        Self::new_with_user(root, user_towerignore_path().as_deref())
+    }
+
+    /// [`new`] with the user-level ignore file supplied by the caller. `None`
+    /// reads no user file, so a test never observes the developer's own rules.
+    pub fn new_with_user(
+        root: PathBuf,
+        user_ignore_path: Option<&Path>,
+    ) -> Result<Self, PathExclusionError> {
         let root = root
             .canonicalize()
             .map_err(|_| PathExclusionError::PolicyEvaluation)?;
         if !root.is_dir() {
             return Err(PathExclusionError::PolicyEvaluation);
         }
-        Ok(Self { root })
+        let user_ignore = match user_ignore_path.filter(|path| path.is_file()) {
+            Some(path) => Some(build_gitignore(&root, path)?),
+            None => None,
+        };
+        Ok(Self { root, user_ignore })
     }
 
     pub(crate) fn walker(root: &Path) -> Walk {
@@ -31,8 +46,16 @@ impl WorkspacePathExclusion {
     }
 
     pub(crate) fn walk_builder(root: &Path) -> WalkBuilder {
+        Self::walk_builder_with_user(root, user_towerignore_path().as_deref())
+    }
+
+    pub(crate) fn walk_builder_with_user(
+        root: &Path,
+        user_ignore_path: Option<&Path>,
+    ) -> WalkBuilder {
         let mut builder = WalkBuilder::new(root);
         builder
+            .current_dir(root)
             .follow_links(false)
             .require_git(false)
             .git_ignore(false)
@@ -40,6 +63,11 @@ impl WorkspacePathExclusion {
             .git_global(false)
             .add_custom_ignore_filename(TOWERIGNORE_FILE_NAME)
             .hidden(true);
+        if let Some(path) = user_ignore_path.filter(|path| path.is_file())
+            && let Some(error) = builder.add_ignore(path)
+        {
+            eprintln!("tower: warning: could not read {}: {error}", path.display());
+        }
         builder
     }
 
@@ -82,13 +110,33 @@ impl WorkspacePathExclusion {
             .ok_or(PathExclusionError::OutsideWorkspace)?;
 
         let mut directory = self.root.clone();
-        let mut result = Match::None;
+        let mut result = match &self.user_ignore {
+            Some(matcher) => match_gitignore(matcher, candidate, is_dir),
+            None => Match::None,
+        };
         result = match_ignore_file(&directory, candidate, is_dir, result)?;
         for component in relative_parent.components() {
             directory.push(component);
             result = match_ignore_file(&directory, candidate, is_dir, result)?;
         }
         Ok(result)
+    }
+}
+
+fn build_gitignore(directory: &Path, path: &Path) -> Result<Gitignore, PathExclusionError> {
+    let mut builder = GitignoreBuilder::new(directory);
+    if builder.add(path).is_some() {
+        return Err(PathExclusionError::PolicyEvaluation);
+    }
+    builder
+        .build()
+        .map_err(|_| PathExclusionError::PolicyEvaluation)
+}
+
+fn match_gitignore(matcher: &Gitignore, candidate: &Path, is_dir: bool) -> Match<()> {
+    match matcher.matched_path_or_any_parents(candidate, is_dir) {
+        Match::None => Match::None,
+        matched => matched.map(|_| ()),
     }
 }
 
@@ -102,19 +150,11 @@ fn match_ignore_file(
     if !ignore_file.is_file() {
         return Ok(previous);
     }
-    let mut builder = GitignoreBuilder::new(directory);
-    if builder.add(ignore_file).is_some() {
-        return Err(PathExclusionError::PolicyEvaluation);
-    }
-    let matcher = builder
-        .build()
-        .map_err(|_| PathExclusionError::PolicyEvaluation)?;
-    Ok(
-        match matcher.matched_path_or_any_parents(candidate, is_dir) {
-            Match::None => previous,
-            matched => matched.map(|_| ()),
-        },
-    )
+    let matcher = build_gitignore(directory, &ignore_file)?;
+    Ok(match match_gitignore(&matcher, candidate, is_dir) {
+        Match::None => previous,
+        matched => matched,
+    })
 }
 
 impl PathExclusionPort for WorkspacePathExclusion {
@@ -173,7 +213,9 @@ mod tests {
 
     use super::WorkspacePathExclusion;
     use crate::domain::RelativePath;
-    use crate::ports::{PathExclusionDecision, PathExclusionError, PathExclusionPort};
+    use crate::ports::{
+        PathExclusionDecision, PathExclusionError, PathExclusionPort, PathExclusionReason,
+    };
     use crate::test_support::{PathExclusionFixture, path_exclusion_contract};
 
     fn materialize_fixture(root: &Path, fixture: PathExclusionFixture) {
@@ -312,5 +354,121 @@ mod tests {
             adapter.classify(&RelativePath::new("linked/secret.rs")),
             Err(PathExclusionError::SymlinkEscape)
         );
+    }
+
+    fn walked_files(root: &Path, user_ignore: Option<&Path>) -> Vec<String> {
+        let mut files: Vec<String> =
+            WorkspacePathExclusion::walk_builder_with_user(root, user_ignore)
+                .build()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_type()
+                        .is_some_and(|file_type| file_type.is_file())
+                })
+                .filter_map(|entry| {
+                    entry
+                        .path()
+                        .strip_prefix(root)
+                        .ok()
+                        .map(|path| path.to_string_lossy().replace('\\', "/"))
+                })
+                .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn user_ignore_excludes_matching_files_in_classification_and_walks() {
+        let root = TempDir::new().unwrap();
+        let user_dir = TempDir::new().unwrap();
+        fs::create_dir_all(root.path().join("src")).unwrap();
+        fs::write(root.path().join("src/main.rs"), b"fn main() {}").unwrap();
+        fs::create_dir_all(root.path().join("node_modules/pkg")).unwrap();
+        fs::write(root.path().join("node_modules/pkg/index.js"), b"export {}").unwrap();
+        fs::write(root.path().join("debug.log"), b"log").unwrap();
+        let user_ignore = user_dir.path().join(".towerignore");
+        fs::write(&user_ignore, "node_modules/\n*.log\n").unwrap();
+
+        let adapter =
+            WorkspacePathExclusion::new_with_user(root.path().to_path_buf(), Some(&user_ignore))
+                .unwrap();
+        assert_eq!(
+            adapter.classify(&RelativePath::new("src/main.rs")),
+            Ok(PathExclusionDecision::Allowed)
+        );
+        for excluded in ["node_modules/pkg/index.js", "debug.log"] {
+            assert_eq!(
+                adapter.classify(&RelativePath::new(excluded)),
+                Ok(PathExclusionDecision::Excluded(
+                    PathExclusionReason::IgnoreRule
+                ))
+            );
+        }
+        assert_eq!(
+            walked_files(root.path(), Some(&user_ignore)),
+            vec!["src/main.rs".to_owned()]
+        );
+    }
+
+    #[test]
+    fn workspace_ignore_overrides_user_ignore_including_negation() {
+        let root = TempDir::new().unwrap();
+        let user_dir = TempDir::new().unwrap();
+        fs::create_dir_all(root.path().join("node_modules/pkg")).unwrap();
+        fs::write(root.path().join("node_modules/pkg/index.js"), b"export {}").unwrap();
+        fs::write(root.path().join("keep.log"), b"keep").unwrap();
+        fs::write(root.path().join("drop.log"), b"drop").unwrap();
+        let user_ignore = user_dir.path().join(".towerignore");
+        fs::write(&user_ignore, "node_modules/\n*.log\n").unwrap();
+        fs::write(
+            root.path().join(".towerignore"),
+            "!node_modules/\n!keep.log\n",
+        )
+        .unwrap();
+
+        let adapter =
+            WorkspacePathExclusion::new_with_user(root.path().to_path_buf(), Some(&user_ignore))
+                .unwrap();
+        assert_eq!(
+            adapter.classify(&RelativePath::new("keep.log")),
+            Ok(PathExclusionDecision::Allowed)
+        );
+        assert_eq!(
+            adapter.classify(&RelativePath::new("node_modules/pkg/index.js")),
+            Ok(PathExclusionDecision::Allowed)
+        );
+        assert_eq!(
+            adapter.classify(&RelativePath::new("drop.log")),
+            Ok(PathExclusionDecision::Excluded(
+                PathExclusionReason::IgnoreRule
+            ))
+        );
+        assert_eq!(
+            walked_files(root.path(), Some(&user_ignore)),
+            vec![
+                "keep.log".to_owned(),
+                "node_modules/pkg/index.js".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn user_ignore_accepts_absent_file_and_rejects_malformed_rules() {
+        let root = TempDir::new().unwrap();
+        fs::write(root.path().join("src.rs"), b"fn main() {}").unwrap();
+        let missing = root.path().join("absent-user-ignore");
+        assert!(
+            WorkspacePathExclusion::new_with_user(root.path().to_path_buf(), Some(&missing))
+                .is_ok()
+        );
+
+        let user_dir = TempDir::new().unwrap();
+        let malformed = user_dir.path().join(".towerignore");
+        fs::write(&malformed, "[z-a]\n").unwrap();
+        assert!(matches!(
+            WorkspacePathExclusion::new_with_user(root.path().to_path_buf(), Some(&malformed)),
+            Err(PathExclusionError::PolicyEvaluation)
+        ));
     }
 }
