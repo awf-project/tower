@@ -14,7 +14,7 @@ pub const TOWERIGNORE_FILE_NAME: &str = ".towerignore";
 
 pub struct WorkspacePathExclusion {
     root: PathBuf,
-    user_ignore: Option<Gitignore>,
+    user_ignore_path: Option<PathBuf>,
 }
 
 impl WorkspacePathExclusion {
@@ -34,11 +34,14 @@ impl WorkspacePathExclusion {
         if !root.is_dir() {
             return Err(PathExclusionError::PolicyEvaluation);
         }
-        let user_ignore = match user_ignore_path.filter(|path| path.is_file()) {
-            Some(path) => Some(build_gitignore(&root, path)?),
-            None => None,
-        };
-        Ok(Self { root, user_ignore })
+        let user_ignore_path = user_ignore_path.map(Path::to_path_buf);
+        if let Some(path) = user_ignore_path.as_deref().filter(|path| path.is_file()) {
+            build_gitignore(&root, path)?;
+        }
+        Ok(Self {
+            root,
+            user_ignore_path,
+        })
     }
 
     pub(crate) fn walker(root: &Path) -> Walk {
@@ -110,8 +113,15 @@ impl WorkspacePathExclusion {
             .ok_or(PathExclusionError::OutsideWorkspace)?;
 
         let mut directory = self.root.clone();
-        let mut result = match &self.user_ignore {
-            Some(matcher) => match_gitignore(matcher, candidate, is_dir),
+        let mut result = match self
+            .user_ignore_path
+            .as_deref()
+            .filter(|path| path.is_file())
+        {
+            Some(path) => {
+                let matcher = build_gitignore(&self.root, path)?;
+                match_gitignore(&matcher, candidate, is_dir)
+            }
             None => Match::None,
         };
         result = match_ignore_file(&directory, candidate, is_dir, result)?;
@@ -450,6 +460,43 @@ mod tests {
                 "keep.log".to_owned(),
                 "node_modules/pkg/index.js".to_owned()
             ]
+        );
+    }
+
+    #[test]
+    fn user_ignore_reloads_after_creation_and_edits() {
+        let root = TempDir::new().unwrap();
+        fs::write(root.path().join("first.log"), b"log").unwrap();
+        fs::write(root.path().join("second.txt"), b"txt").unwrap();
+        let user_dir = TempDir::new().unwrap();
+        let user_ignore = user_dir.path().join(".towerignore");
+
+        let adapter =
+            WorkspacePathExclusion::new_with_user(root.path().to_path_buf(), Some(&user_ignore))
+                .unwrap();
+        assert_eq!(
+            adapter.classify(&RelativePath::new("first.log")),
+            Ok(PathExclusionDecision::Allowed)
+        );
+
+        fs::write(&user_ignore, "*.log\n").unwrap();
+        assert_eq!(
+            adapter.classify(&RelativePath::new("first.log")),
+            Ok(PathExclusionDecision::Excluded(
+                PathExclusionReason::IgnoreRule
+            ))
+        );
+
+        fs::write(&user_ignore, "*.txt\n").unwrap();
+        assert_eq!(
+            adapter.classify(&RelativePath::new("first.log")),
+            Ok(PathExclusionDecision::Allowed)
+        );
+        assert_eq!(
+            adapter.classify(&RelativePath::new("second.txt")),
+            Ok(PathExclusionDecision::Excluded(
+                PathExclusionReason::IgnoreRule
+            ))
         );
     }
 
