@@ -248,6 +248,14 @@ impl ProductionDaemonGuard {
         status
     }
 
+    fn wait_with_output_and_disarm(&mut self) -> std::process::Output {
+        self.child
+            .take()
+            .expect("daemon guard is armed")
+            .wait_with_output()
+            .expect("collect daemon output")
+    }
+
     fn wait_and_disarm_with_timeout(&mut self, timeout: Duration) -> std::process::ExitStatus {
         let deadline = Instant::now() + timeout;
         loop {
@@ -6656,7 +6664,7 @@ fn user_level_towerignore_applies_to_every_workspace() {
     let empty_extensions = workspace.join("empty-extensions");
     fs::create_dir_all(&empty_extensions).unwrap();
 
-    let mut daemon = Command::new(&binary)
+    let daemon = Command::new(&binary)
         .arg("daemon")
         .arg("--workspace-dir")
         .arg(workspace)
@@ -6671,10 +6679,18 @@ fn user_level_towerignore_applies_to_every_workspace() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("start daemon with user-level towerignore");
+    let mut daemon = ProductionDaemonGuard::new(daemon, &binary, workspace);
 
     let mut observed = Err("daemon inventory was not queried".to_owned());
     wait_until(Duration::from_secs(30), || {
-        if daemon.try_wait().unwrap().is_some() {
+        if daemon
+            .child
+            .as_mut()
+            .expect("daemon guard is armed")
+            .try_wait()
+            .unwrap()
+            .is_some()
+        {
             return true;
         }
         if !socket_path(workspace).exists() {
@@ -6693,7 +6709,7 @@ fn user_level_towerignore_applies_to_every_workspace() {
 
     let shutdown = run_production(&binary, workspace, "shutdown");
     assert!(shutdown.status.success(), "shutdown failed: {shutdown:?}");
-    let output = daemon.wait_with_output().unwrap();
+    let output = daemon.wait_with_output_and_disarm();
     assert!(output.status.success(), "daemon failed: {output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
