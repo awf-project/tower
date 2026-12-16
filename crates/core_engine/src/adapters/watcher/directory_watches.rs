@@ -16,7 +16,7 @@ pub(super) struct DirectoryWatches {
     root: PathBuf,
     registered: HashSet<PathBuf>,
     user_ignore_path: Option<PathBuf>,
-    user_watch_dir: Option<PathBuf>,
+    user_watch_dirs: HashSet<PathBuf>,
 }
 
 impl DirectoryWatches {
@@ -35,7 +35,7 @@ impl DirectoryWatches {
             root: root.clone(),
             registered: HashSet::new(),
             user_ignore_path,
-            user_watch_dir: None,
+            user_watch_dirs: HashSet::new(),
         };
         let mode = if RecommendedWatcher::kind() == WatcherKind::Inotify {
             RecursiveMode::NonRecursive
@@ -51,9 +51,13 @@ impl DirectoryWatches {
             .map_err(WatcherError::NotifyWatch)?;
         if mode == RecursiveMode::NonRecursive {
             watches.registered.insert(root.clone());
+        }
+        // Subscribe to the user ignore first: an edit while `install` walks the
+        // workspace must be visible so newly unexcluded subtrees get watched.
+        watches.ensure_user_watch()?;
+        if mode == RecursiveMode::NonRecursive {
             watches.install(&root)?;
         }
-        watches.ensure_user_watch()?;
         Ok(watches)
     }
 
@@ -68,12 +72,9 @@ impl DirectoryWatches {
         let user_ancestor_changed = user_path
             .as_deref()
             .is_some_and(|path| event_mentions_ancestor(event, path));
-        if user_path
-            .as_deref()
-            .is_some_and(|path| event_replaces_ancestor(event, path))
-        {
-            // A watched ancestor may have been renamed away and replaced at
-            // the same pathname, so the existing inode watch is stale.
+        if user_ancestor_changed {
+            // An ancestor watch may now name a replacement directory. Rebind
+            // every user watch, including ones whose pathname is unchanged.
             self.release_user_watch();
         }
         let user_policy_changed = user_file_changed || user_ancestor_changed;
@@ -85,7 +86,7 @@ impl DirectoryWatches {
             }
         }
         let mut reconcile = user_policy_changed;
-        if !is_inotify {
+        if !event_touches_workspace(event, &self.root) || !is_inotify {
             return Ok(reconcile);
         }
         let (removed, arrived) = match event {
@@ -131,57 +132,54 @@ impl DirectoryWatches {
     }
 
     fn ensure_user_watch(&mut self) -> Result<(), WatcherError> {
-        let Some(user_path) = self.user_ignore_path.as_deref() else {
-            self.release_user_watch();
-            return Ok(());
-        };
-        let Some(watch_dir) = existing_watch_directory(user_path) else {
-            self.release_user_watch();
-            return Ok(());
-        };
         let is_inotify = RecommendedWatcher::kind() == WatcherKind::Inotify;
-        if self.registered.contains(&watch_dir)
-            || (!is_inotify && watch_dir.starts_with(&self.root))
-        {
-            self.release_user_watch();
-            return Ok(());
-        }
-        if self.user_watch_dir.as_deref() == Some(watch_dir.as_path()) {
-            return Ok(());
-        }
-        let mode = if is_inotify {
-            RecursiveMode::NonRecursive
-        } else {
-            RecursiveMode::Recursive
-        };
-        match self.watcher.watch(&watch_dir, mode) {
-            Ok(()) => {
-                if let Some(previous) = self.user_watch_dir.replace(watch_dir)
-                    && previous != self.root
-                    && !self.registered.contains(&previous)
-                    && (is_inotify || !previous.starts_with(&self.root))
-                {
-                    let _ = self.watcher.unwatch(&previous);
-                }
+        let desired: HashSet<PathBuf> = self
+            .user_ignore_path
+            .as_deref()
+            .map(user_watch_directories)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|dir| {
+                !self.registered.contains(dir) && (is_inotify || !dir.starts_with(&self.root))
+            })
+            .collect();
+        let stale: Vec<_> = self.user_watch_dirs.difference(&desired).cloned().collect();
+        for dir in stale {
+            self.user_watch_dirs.remove(&dir);
+            if dir != self.root
+                && !self.registered.contains(&dir)
+                && (is_inotify || !dir.starts_with(&self.root))
+            {
+                let _ = self.watcher.unwatch(&dir);
             }
-            Err(error) => {
-                eprintln!(
-                    "tower: warning: could not watch {} for the user .towerignore: {error}",
-                    watch_dir.display()
-                );
+        }
+        for dir in desired {
+            if self.user_watch_dirs.contains(&dir) {
+                continue;
+            }
+            match self.watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    self.user_watch_dirs.insert(dir);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "tower: warning: could not watch {} for the user .towerignore: {error}",
+                        dir.display()
+                    );
+                }
             }
         }
         Ok(())
     }
 
     fn release_user_watch(&mut self) {
-        if let Some(previous) = self.user_watch_dir.take() {
-            let is_inotify = RecommendedWatcher::kind() == WatcherKind::Inotify;
-            if previous != self.root
-                && !self.registered.contains(&previous)
-                && (is_inotify || !previous.starts_with(&self.root))
+        let is_inotify = RecommendedWatcher::kind() == WatcherKind::Inotify;
+        for dir in std::mem::take(&mut self.user_watch_dirs) {
+            if dir != self.root
+                && !self.registered.contains(&dir)
+                && (is_inotify || !dir.starts_with(&self.root))
             {
-                let _ = self.watcher.unwatch(&previous);
+                let _ = self.watcher.unwatch(&dir);
             }
         }
     }
@@ -237,15 +235,19 @@ impl DirectoryWatches {
             if ty.is_file() {
                 populated = true;
             } else if ty.is_dir() && !self.registered.contains(entry.path()) {
-                match self
-                    .watcher
-                    .watch(entry.path(), RecursiveMode::NonRecursive)
-                {
+                let path = entry.into_path();
+                if self.user_watch_dirs.remove(&path) {
+                    // The directory already has a user watch; hand that kernel
+                    // watch over to workspace subscription tracking.
+                    self.registered.insert(path);
+                    continue;
+                }
+                match self.watcher.watch(&path, RecursiveMode::NonRecursive) {
                     Ok(()) => {
-                        self.registered.insert(entry.into_path());
+                        self.registered.insert(path);
                     }
                     Err(error)
-                        if entry.path() != self.root
+                        if path != self.root
                             && matches!(error.kind, notify::ErrorKind::PathNotFound) => {}
                     Err(error) => return Err(WatcherError::NotifyWatch(error)),
                 }
@@ -274,29 +276,30 @@ fn event_mentions_ancestor(event: &WatchEvent, target: &Path) -> bool {
     }
 }
 
-fn event_replaces_ancestor(event: &WatchEvent, target: &Path) -> bool {
-    let is_ancestor = |path: &Path| path != target && target.starts_with(path);
+fn event_touches_workspace(event: &WatchEvent, root: &Path) -> bool {
     match event {
-        WatchEvent::Create(path) | WatchEvent::Delete(path) => is_ancestor(path),
-        WatchEvent::Rename { from, to } => is_ancestor(from) || is_ancestor(to),
-        WatchEvent::Modify(_) => false,
+        WatchEvent::Create(path) | WatchEvent::Modify(path) | WatchEvent::Delete(path) => {
+            path.starts_with(root)
+        }
+        WatchEvent::Rename { from, to } => from.starts_with(root) || to.starts_with(root),
     }
 }
 
-/// Nearest existing directory from the user file's parent upward that can be
-/// watched to observe the file (or its missing parent directories) appearing.
-fn existing_watch_directory(user_path: &Path) -> Option<PathBuf> {
-    let parent = user_path.parent()?;
-    if parent.is_dir() {
-        return Some(parent.to_path_buf());
-    }
-    let mut candidate = parent;
-    loop {
-        if candidate.is_dir() && candidate.parent().is_some() {
-            return Some(candidate.to_path_buf());
+/// Existing ancestors of the user file, excluding filesystem root. Watching
+/// each one keeps ancestor replacements observable after the config tree exists.
+fn user_watch_directories(user_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut candidate = user_path.parent();
+    while let Some(dir) = candidate {
+        if dir.parent().is_none() {
+            break;
         }
-        candidate = candidate.parent()?;
+        if dir.is_dir() {
+            dirs.push(dir.to_path_buf());
+        }
+        candidate = dir.parent();
     }
+    dirs
 }
 
 /// Start at the workspace root even for a newly arrived subtree. This applies
@@ -332,6 +335,7 @@ fn scoped_walk<'a>(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::adapters::watcher::notify_watcher::raw_to_watch_events;
     use std::fs;
 
     #[test]
@@ -549,9 +553,9 @@ mod tests {
             .into_iter()
             .collect::<HashSet<_>>();
 
-        // The config directory is missing, so its nearest existing ancestor is
+        // The config directory is missing, so its existing ancestors are
         // watched until the directory appears.
-        assert_eq!(watches.user_watch_dir.as_deref(), Some(config_base.path()));
+        assert!(watches.user_watch_dirs.contains(config_base.path()));
         assert!(watched(&watches).contains(config_base.path()));
         assert_eq!(workspace_watched(&watches), all_workspace);
 
@@ -562,8 +566,9 @@ mod tests {
                 .update(&WatchEvent::Create(user_dir.clone()))
                 .unwrap()
         );
-        assert_eq!(watches.user_watch_dir.as_deref(), Some(user_dir.as_path()));
-        assert!(!watched(&watches).contains(config_base.path()));
+        assert!(watches.user_watch_dirs.contains(&user_dir));
+        assert!(watches.user_watch_dirs.contains(config_base.path()));
+        assert!(watched(&watches).contains(user_dir.as_path()));
         assert_eq!(
             workspace_watched(&watches),
             ["", "src"].map(|dir| root.join(dir)).into_iter().collect()
@@ -583,7 +588,7 @@ mod tests {
                 })
                 .unwrap()
         );
-        assert_eq!(watches.user_watch_dir.as_deref(), Some(user_dir.as_path()));
+        assert!(watches.user_watch_dirs.contains(&user_dir));
         assert_eq!(
             workspace_watched(&watches),
             ["", "cache", "cache/inner"]
@@ -617,7 +622,102 @@ mod tests {
                 .update(&WatchEvent::Delete(user_dir.clone()))
                 .unwrap()
         );
-        assert_eq!(watches.user_watch_dir.as_deref(), Some(config_base.path()));
+        assert!(!watches.user_watch_dirs.contains(&user_dir));
+        assert!(watches.user_watch_dirs.contains(config_base.path()));
         assert_eq!(workspace_watched(&watches), all_workspace);
+    }
+
+    #[test]
+    fn inotify_rebinds_user_watch_when_config_ancestor_is_replaced() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let config_root = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let root_buf = root.to_path_buf();
+        for dir in ["src", "cache/inner"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("cache/inner/data.bin"), b"data").unwrap();
+        let config_base = config_root.path().join(".config");
+        let user_dir = config_base.join("tower");
+        fs::create_dir_all(&user_dir).unwrap();
+        let user_ignore = user_dir.join(".towerignore");
+        fs::write(&user_ignore, "cache/\n").unwrap();
+
+        let (event_tx, event_rx) = mpsc::channel();
+        let watcher = notify::recommended_watcher(move |result| {
+            let _ = event_tx.send(result);
+        })
+        .unwrap();
+        let mut watches =
+            DirectoryWatches::start_with_user(watcher, root_buf.clone(), Some(user_ignore.clone()))
+                .unwrap();
+        let workspace_watched = |watches: &DirectoryWatches| -> HashSet<PathBuf> {
+            watches
+                .watcher
+                .watched_paths()
+                .unwrap()
+                .into_iter()
+                .map(|watch| watch.path)
+                .filter(|path| path.starts_with(root))
+                .collect()
+        };
+        let expected_cache_excluded: HashSet<_> =
+            ["", "src"].map(|dir| root.join(dir)).into_iter().collect();
+        let expected_src_excluded: HashSet<_> = ["", "cache", "cache/inner"]
+            .map(|dir| root.join(dir))
+            .into_iter()
+            .collect();
+        assert_eq!(workspace_watched(&watches), expected_cache_excluded);
+        assert!(watches.user_watch_dirs.contains(&user_dir));
+        assert!(watches.user_watch_dirs.contains(&config_base));
+        while event_rx.try_recv().is_ok() {}
+
+        // Replace the ancestor of the watched user config directory while the
+        // watcher is running, then feed the real filesystem events through it.
+        let moved = config_root.path().join(".config-away");
+        fs::rename(&config_base, &moved).unwrap();
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::write(&user_ignore, "src/\n").unwrap();
+
+        let pump = |watches: &mut DirectoryWatches, expected: &HashSet<PathBuf>| -> bool {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if workspace_watched(watches) == *expected {
+                    return true;
+                }
+                let wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(200));
+                match event_rx.recv_timeout(wait) {
+                    Ok(Ok(raw)) => {
+                        for event in raw_to_watch_events(raw, &root_buf) {
+                            watches.update(&event).unwrap();
+                        }
+                    }
+                    Ok(Err(_)) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            workspace_watched(watches) == *expected
+        };
+
+        assert!(
+            pump(&mut watches, &expected_src_excluded),
+            "replacing an ancestor must refresh workspace watches: {:?}",
+            workspace_watched(&watches)
+        );
+        assert!(watches.user_watch_dirs.contains(&user_dir));
+        assert!(watches.user_watch_dirs.contains(&config_base));
+
+        fs::write(&user_ignore, "cache/\n").unwrap();
+        assert!(
+            pump(&mut watches, &expected_cache_excluded),
+            "edits in the replacement user config must be observed: {:?}",
+            workspace_watched(&watches)
+        );
     }
 }
