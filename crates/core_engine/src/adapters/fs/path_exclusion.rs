@@ -34,13 +34,12 @@ impl WorkspacePathExclusion {
         if !root.is_dir() {
             return Err(PathExclusionError::PolicyEvaluation);
         }
-        let user_ignore_path = user_ignore_path.map(Path::to_path_buf);
-        if let Some(path) = user_ignore_path.as_deref().filter(|path| path.is_file()) {
+        if let Some(path) = user_ignore_path.filter(|path| path.is_file()) {
             build_gitignore(&root, path)?;
         }
         Ok(Self {
             root,
-            user_ignore_path,
+            user_ignore_path: user_ignore_path.map(Path::to_path_buf),
         })
     }
 
@@ -66,10 +65,20 @@ impl WorkspacePathExclusion {
             .git_global(false)
             .add_custom_ignore_filename(TOWERIGNORE_FILE_NAME)
             .hidden(true);
-        if let Some(path) = user_ignore_path.filter(|path| path.is_file())
-            && let Some(error) = builder.add_ignore(path)
-        {
-            eprintln!("tower: warning: could not read {}: {error}", path.display());
+        if let Some(path) = user_ignore_path.filter(|path| path.is_file()) {
+            // `add_ignore` keeps the valid rules of a partially malformed file;
+            // validate first so a bad user file is skipped as a whole.
+            match build_gitignore(root, path) {
+                Ok(_) => {
+                    if let Some(error) = builder.add_ignore(path) {
+                        eprintln!("tower: warning: could not read {}: {error}", path.display());
+                    }
+                }
+                Err(_) => eprintln!(
+                    "tower: warning: ignoring malformed ignore file {}",
+                    path.display()
+                ),
+            }
         }
         builder
     }
@@ -106,6 +115,7 @@ impl WorkspacePathExclusion {
         &self,
         candidate: &Path,
         is_dir: bool,
+        user_ignore: Option<&Gitignore>,
     ) -> Result<Match<()>, PathExclusionError> {
         let relative_parent = candidate
             .parent()
@@ -113,15 +123,8 @@ impl WorkspacePathExclusion {
             .ok_or(PathExclusionError::OutsideWorkspace)?;
 
         let mut directory = self.root.clone();
-        let mut result = match self
-            .user_ignore_path
-            .as_deref()
-            .filter(|path| path.is_file())
-        {
-            Some(path) => {
-                let matcher = build_gitignore(&self.root, path)?;
-                match_gitignore(&matcher, candidate, is_dir)
-            }
+        let mut result = match user_ignore {
+            Some(matcher) => match_gitignore(matcher, candidate, is_dir),
             None => Match::None,
         };
         result = match_ignore_file(&directory, candidate, is_dir, result)?;
@@ -195,16 +198,28 @@ impl PathExclusionPort for WorkspacePathExclusion {
             .parent()
             .and_then(|parent| parent.strip_prefix(&self.root).ok())
             .ok_or(PathExclusionError::OutsideWorkspace)?;
+        // Reread the user file per classification: the watcher outlives edits
+        // to it, and walks already read the file fresh.
+        let user_ignore = match &self.user_ignore_path {
+            Some(path) if path.is_file() => Some(build_gitignore(&self.root, path)?),
+            _ => None,
+        };
         let mut ancestor = self.root.clone();
         for component in relative_parent.components() {
             ancestor.push(component);
-            if self.ignore_match(&ancestor, true)?.is_ignore() {
+            if self
+                .ignore_match(&ancestor, true, user_ignore.as_ref())?
+                .is_ignore()
+            {
                 return Ok(PathExclusionDecision::Excluded(
                     PathExclusionReason::IgnoreRule,
                 ));
             }
         }
-        if self.ignore_match(&candidate, false)?.is_ignore() {
+        if self
+            .ignore_match(&candidate, false, user_ignore.as_ref())?
+            .is_ignore()
+        {
             return Ok(PathExclusionDecision::Excluded(
                 PathExclusionReason::IgnoreRule,
             ));
@@ -464,39 +479,52 @@ mod tests {
     }
 
     #[test]
-    fn user_ignore_reloads_after_creation_and_edits() {
+    fn user_ignore_reloads_after_edits_and_when_the_file_appears() {
         let root = TempDir::new().unwrap();
-        fs::write(root.path().join("first.log"), b"log").unwrap();
-        fs::write(root.path().join("second.txt"), b"txt").unwrap();
         let user_dir = TempDir::new().unwrap();
+        fs::write(root.path().join("debug.log"), b"log").unwrap();
         let user_ignore = user_dir.path().join(".towerignore");
 
         let adapter =
             WorkspacePathExclusion::new_with_user(root.path().to_path_buf(), Some(&user_ignore))
                 .unwrap();
         assert_eq!(
-            adapter.classify(&RelativePath::new("first.log")),
+            adapter.classify(&RelativePath::new("debug.log")),
             Ok(PathExclusionDecision::Allowed)
         );
 
         fs::write(&user_ignore, "*.log\n").unwrap();
         assert_eq!(
-            adapter.classify(&RelativePath::new("first.log")),
+            adapter.classify(&RelativePath::new("debug.log")),
             Ok(PathExclusionDecision::Excluded(
                 PathExclusionReason::IgnoreRule
             ))
         );
 
-        fs::write(&user_ignore, "*.txt\n").unwrap();
+        fs::write(&user_ignore, "!*.log\n").unwrap();
         assert_eq!(
-            adapter.classify(&RelativePath::new("first.log")),
+            adapter.classify(&RelativePath::new("debug.log")),
             Ok(PathExclusionDecision::Allowed)
         );
+
+        fs::write(&user_ignore, "*.log\n[z-a]\n").unwrap();
         assert_eq!(
-            adapter.classify(&RelativePath::new("second.txt")),
-            Ok(PathExclusionDecision::Excluded(
-                PathExclusionReason::IgnoreRule
-            ))
+            adapter.classify(&RelativePath::new("debug.log")),
+            Err(PathExclusionError::PolicyEvaluation)
+        );
+    }
+
+    #[test]
+    fn malformed_user_ignore_is_skipped_by_walks() {
+        let root = TempDir::new().unwrap();
+        let user_dir = TempDir::new().unwrap();
+        fs::write(root.path().join("debug.log"), b"log").unwrap();
+        let user_ignore = user_dir.path().join(".towerignore");
+        fs::write(&user_ignore, "*.log\n[z-a]\n").unwrap();
+
+        assert_eq!(
+            walked_files(root.path(), Some(&user_ignore)),
+            vec!["debug.log".to_owned()]
         );
     }
 
