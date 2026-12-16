@@ -16,7 +16,7 @@ pub(super) struct DirectoryWatches {
     root: PathBuf,
     registered: HashSet<PathBuf>,
     user_ignore_path: Option<PathBuf>,
-    user_target_path: Option<PathBuf>,
+    user_policy_paths: Vec<PathBuf>,
     user_watch_dirs: HashSet<PathBuf>,
 }
 
@@ -36,7 +36,7 @@ impl DirectoryWatches {
             root: root.clone(),
             registered: HashSet::new(),
             user_ignore_path,
-            user_target_path: None,
+            user_policy_paths: Vec::new(),
             user_watch_dirs: HashSet::new(),
         };
         let mode = if RecommendedWatcher::kind() == WatcherKind::Inotify {
@@ -68,19 +68,14 @@ impl DirectoryWatches {
     pub(super) fn update(&mut self, event: &WatchEvent) -> Result<bool, WatcherError> {
         let is_inotify = RecommendedWatcher::kind() == WatcherKind::Inotify;
         let user_path = self.user_ignore_path.clone();
-        let user_target = self.user_target_path.clone();
-        let user_file_changed = user_path
-            .as_deref()
-            .is_some_and(|path| event_mentions_path(event, path))
-            || user_target
-                .as_deref()
-                .is_some_and(|path| event_mentions_path(event, path));
-        let user_ancestor_changed = user_path
-            .as_deref()
-            .is_some_and(|path| event_mentions_ancestor(event, path))
-            || user_target
-                .as_deref()
-                .is_some_and(|path| event_mentions_ancestor(event, path));
+        let user_file_changed = self
+            .user_policy_paths
+            .iter()
+            .any(|path| event_mentions_path(event, path));
+        let user_ancestor_changed = self
+            .user_policy_paths
+            .iter()
+            .any(|path| event_mentions_ancestor(event, path));
         if user_ancestor_changed {
             // An ancestor watch may now name a replacement directory. Rebind
             // every user watch, including ones whose pathname is unchanged.
@@ -142,21 +137,15 @@ impl DirectoryWatches {
 
     fn ensure_user_watch(&mut self) -> Result<(), WatcherError> {
         let is_inotify = RecommendedWatcher::kind() == WatcherKind::Inotify;
-        self.user_target_path = self
+        self.user_policy_paths = self
             .user_ignore_path
             .as_deref()
-            .and_then(resolved_user_ignore_target);
+            .map(user_ignore_chain)
+            .unwrap_or_default();
         let desired: HashSet<PathBuf> = self
-            .user_ignore_path
-            .as_deref()
-            .into_iter()
-            .flat_map(user_watch_directories)
-            .chain(
-                self.user_target_path
-                    .as_deref()
-                    .into_iter()
-                    .flat_map(user_watch_directories),
-            )
+            .user_policy_paths
+            .iter()
+            .flat_map(|path| user_watch_directories(path))
             .filter(|dir| {
                 !self.registered.contains(dir) && (is_inotify || !dir.starts_with(&self.root))
             })
@@ -303,28 +292,51 @@ fn event_touches_workspace(event: &WatchEvent, root: &Path) -> bool {
     }
 }
 
-/// Resolve a symlinked user ignore file to the target that edits actually
-/// change, retaining the original path's watches so a symlink swap is seen.
-fn resolved_user_ignore_target(user_path: &Path) -> Option<PathBuf> {
-    let metadata = std::fs::symlink_metadata(user_path).ok()?;
-    if !metadata.file_type().is_symlink() {
-        return None;
-    }
-    let link_target = std::fs::read_link(user_path).ok()?;
-    let target = if link_target.is_absolute() {
-        link_target
-    } else {
-        user_path.parent()?.join(link_target)
-    };
-    Some(std::fs::canonicalize(&target).unwrap_or_else(|_| {
-        let parent = target
-            .parent()
-            .and_then(|parent| std::fs::canonicalize(parent).ok());
-        match (parent, target.file_name()) {
-            (Some(parent), Some(name)) => parent.join(name),
-            _ => target,
+/// The user file, every symlink hop it names, and the canonical final target.
+/// Watching each hop catches replacements that retarget later edits.
+fn user_ignore_chain(user_path: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![user_path.to_path_buf()];
+    let mut seen = HashSet::from([user_path.to_path_buf()]);
+    let mut current = user_path.to_path_buf();
+    while paths.len() < 40 {
+        let Ok(metadata) = std::fs::symlink_metadata(&current) else {
+            break;
+        };
+        if !metadata.file_type().is_symlink() {
+            break;
         }
-    }))
+        let Ok(link) = std::fs::read_link(&current) else {
+            break;
+        };
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        let next = if link.is_absolute() {
+            link
+        } else {
+            parent.join(link)
+        };
+        if !seen.insert(next.clone()) {
+            break;
+        }
+        paths.push(next.clone());
+        current = next;
+    }
+    if let Some(last) = paths.last() {
+        let canonical = std::fs::canonicalize(last).unwrap_or_else(|_| {
+            let parent = last
+                .parent()
+                .and_then(|parent| std::fs::canonicalize(parent).ok());
+            match (parent, last.file_name()) {
+                (Some(parent), Some(name)) => parent.join(name),
+                _ => last.clone(),
+            }
+        });
+        if seen.insert(canonical.clone()) {
+            paths.push(canonical);
+        }
+    }
+    paths
 }
 
 /// Existing ancestors of the user file, excluding filesystem root. Watching
@@ -862,6 +874,111 @@ mod tests {
         assert!(
             pump(&mut watches, &expected_src_excluded),
             "edits to the replacement symlink target must be observed: {:?}",
+            workspace_watched(&watches)
+        );
+    }
+
+    #[test]
+    fn inotify_follows_symlink_chain_when_an_intermediate_link_is_swapped() {
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let config_root = tempfile::tempdir().unwrap();
+        let target_one_dir = tempfile::tempdir().unwrap();
+        let target_two_dir = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let root_buf = root.to_path_buf();
+        for dir in ["src", "cache/inner"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("cache/inner/data.bin"), b"data").unwrap();
+        let user_dir = config_root.path().join("tower");
+        fs::create_dir_all(&user_dir).unwrap();
+        let user_ignore = user_dir.join(".towerignore");
+        let hop = config_root.path().join("active-ignore");
+        let target_one = target_one_dir.path().join("one.ignore");
+        let target_two = target_two_dir.path().join("two.ignore");
+        fs::write(&target_one, "cache/\n").unwrap();
+        fs::write(&target_two, "cache/\n").unwrap();
+        symlink(&target_one, &hop).unwrap();
+        symlink(&hop, &user_ignore).unwrap();
+
+        let (event_tx, event_rx) = mpsc::channel();
+        let watcher = notify::recommended_watcher(move |result| {
+            let _ = event_tx.send(result);
+        })
+        .unwrap();
+        let mut watches =
+            DirectoryWatches::start_with_user(watcher, root_buf.clone(), Some(user_ignore.clone()))
+                .unwrap();
+        let workspace_watched = |watches: &DirectoryWatches| -> HashSet<PathBuf> {
+            watches
+                .watcher
+                .watched_paths()
+                .unwrap()
+                .into_iter()
+                .map(|watch| watch.path)
+                .filter(|path| path.starts_with(root))
+                .collect()
+        };
+        let expected_cache_excluded: HashSet<_> =
+            ["", "src"].map(|dir| root.join(dir)).into_iter().collect();
+        let expected_src_excluded: HashSet<_> = ["", "cache", "cache/inner"]
+            .map(|dir| root.join(dir))
+            .into_iter()
+            .collect();
+        assert_eq!(workspace_watched(&watches), expected_cache_excluded);
+        assert!(watches.user_watch_dirs.contains(config_root.path()));
+        assert!(watches.user_watch_dirs.contains(target_one_dir.path()));
+        while event_rx.try_recv().is_ok() {}
+
+        let pump = |watches: &mut DirectoryWatches, expected: &HashSet<PathBuf>| -> bool {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if workspace_watched(watches) == *expected {
+                    return true;
+                }
+                let wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(200));
+                match event_rx.recv_timeout(wait) {
+                    Ok(Ok(raw)) => {
+                        for event in raw_to_watch_events(raw, &root_buf) {
+                            watches.update(&event).unwrap();
+                        }
+                    }
+                    Ok(Err(_)) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            workspace_watched(watches) == *expected
+        };
+
+        fs::write(&target_one, "src/\n").unwrap();
+        assert!(
+            pump(&mut watches, &expected_src_excluded),
+            "edits through a symlink chain must be observed: {:?}",
+            workspace_watched(&watches)
+        );
+
+        let replacement = config_root.path().join("active-ignore.tmp");
+        symlink(&target_two, &replacement).unwrap();
+        fs::rename(&replacement, &hop).unwrap();
+        assert!(
+            pump(&mut watches, &expected_cache_excluded),
+            "swapping an intermediate link must switch targets: {:?}",
+            workspace_watched(&watches)
+        );
+        assert!(watches.user_watch_dirs.contains(target_two_dir.path()));
+        assert!(!watches.user_watch_dirs.contains(target_one_dir.path()));
+
+        fs::write(&target_two, "src/\n").unwrap();
+        assert!(
+            pump(&mut watches, &expected_src_excluded),
+            "edits to the new chain target must be observed: {:?}",
             workspace_watched(&watches)
         );
     }
