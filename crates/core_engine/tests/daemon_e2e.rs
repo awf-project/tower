@@ -2096,6 +2096,7 @@ fn fresh_init_then_daemon_startup_indexes_every_eligible_fixture_path() {
 
     wait_until(Duration::from_secs(10), || socket_path(workspace).exists());
     let expected_paths = vec![
+        "AGENTS.md".to_owned(),
         "nested/deeper/two.php".to_owned(),
         "nested/one.go".to_owned(),
         "root.rs".to_owned(),
@@ -2181,6 +2182,7 @@ fn generated_config_is_canonical_and_reconciliation_failure_is_process_visible()
         .expect("start daemon after canonical init");
     wait_until(Duration::from_secs(10), || socket_path(workspace).exists());
     let expected = vec![
+        "AGENTS.md".to_owned(),
         "nested/deeper/two.php".to_owned(),
         "nested/one.go".to_owned(),
         "root.rs".to_owned(),

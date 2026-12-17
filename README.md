@@ -91,6 +91,58 @@ prevents startup and requires manual migration. `tower init` never overwrites an
 existing configuration or ignore file; see
 [Configuration](https://docs.awf-project.ai/tower/user-guide/workspace-configuration/) for the schema and migration steps.
 
+After scaffolding succeeds, `tower init` also synchronizes concise Tower MCP guidance in one
+root-level agent instruction file. It updates `AGENTS.md` when present, otherwise `CLAUDE.md` when
+present, and otherwise creates `AGENTS.md`. Only Tower's marked guidance block is replaced; the
+rest of the selected file and the unselected instruction file are preserved. To refresh guidance
+without creating or changing `.towerignore` or `.tower/config.toml`, run:
+
+```bash
+tower init --sync-instructions
+```
+
+If synchronization fails after scaffolding, the completed scaffold is preserved; correct the
+instruction target and rerun the same command to recover.
+
+### CLI Flags
+
+| Flag                  | Description                                                                                   |
+| --------------------- | --------------------------------------------------------------------------------------------- |
+| `--sync-instructions` | With `tower init`, refresh agent guidance only; does not create or modify Tower config files. |
+
+### Extension Development Commands
+
+| Command                                              | Description                                                                               |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `tower extension new <NAME> <PATH>`                  | Generate a Rust extension in a new or empty directory.                                    |
+| `tower extension check <PATH>`                       | Validate a package directory without launching its executable.                            |
+| `tower extension link <PATH> --workspace-dir <PATH>` | Link the package to the selected workspace. Restart its daemon to discover the extension. |
+
+Create and validate a starter extension in a directory outside the Tower repository.
+
+```bash
+tower extension new weather ./weather
+cd ./weather
+cargo build
+tower extension check .
+```
+
+`new` generates the source files and manifest. Run `cargo build` to create the debug executable
+that `extension.toml` declares in `command[0]`. Both `check` and `link` require that executable.
+If you see `E_EXT_PACKAGE_EXECUTABLE` immediately after `new`, build the project and retry.
+
+For `link`, the first path identifies the package containing `extension.toml`. Always pass
+the target workspace explicitly, for example `tower extension link . --workspace-dir ../editor` from the project directory.
+The global option also works before `extension`.
+
+Links are stored as canonical package roots in the workspace configuration and are revalidated when
+the daemon starts. The equivalent configuration shape is:
+
+```toml
+[extensions]
+linked = ["/path/to/external-extension"]
+```
+
 A workspace configuration is not the only source. Tower also reads a user-level file,
 `$XDG_CONFIG_HOME/tower/config.toml`, so a default set once applies to every workspace. When
 `XDG_CONFIG_HOME` is unset, empty, or relative, Tower reads `~/.config/tower/config.toml` instead. A
@@ -155,7 +207,8 @@ tower status
 tower shutdown
 ```
 
-Workspace resolution is consistent across commands:
+Commands that resolve a workspace use the following priority. `extension link` requires
+`--workspace-dir` and skips both fallbacks.
 
 | Priority | Mechanism                          |
 | -------- | ---------------------------------- |

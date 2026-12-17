@@ -403,14 +403,17 @@ dependencies = [
  "regex",
  "rmcp",
  "rustix",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
  "sled",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "toml",
+ "toml_edit",
  "url",
 ]
 
@@ -2710,6 +2713,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

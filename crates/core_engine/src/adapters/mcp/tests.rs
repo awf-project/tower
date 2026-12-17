@@ -16,7 +16,6 @@
 use std::sync::{Arc, Mutex};
 
 use rmcp::model::ContentBlock as Content;
-use rmcp::service::PeerRequestOptions;
 use rmcp::{RoleClient, ServerHandler, ServiceExt};
 use serde_json::json;
 
@@ -120,6 +119,7 @@ fn make_native_registry() -> ExtensionMergedRegistry {
     ExtensionMergedRegistry::new(make_empty_engine_state(), ext_reg)
 }
 
+#[cfg(target_os = "linux")]
 fn make_cancellable_sidecar_registry(marker: &std::path::Path) -> ExtensionMergedRegistry {
     use crate::adapters::InMemoryAstIndex;
     use crate::adapters::extension::host_deps::UnsupportedApplyEditsHost;
@@ -239,7 +239,7 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 /// Independently authored snapshot of the public native-tool inventory.  Keep
 /// this separate from `NativeToolRegistry::descriptors()` so consolidation
 /// cannot silently alter an existing name, description, order, or schema.
-fn expected_native_tool_descriptions() -> Vec<ToolDesc> {
+pub(super) fn expected_native_tool_descriptions() -> Vec<ToolDesc> {
     vec![
         ToolDesc { name: "tower_find_file".into(), description: "Find files in the workspace whose path matches the query string.".into(), input_schema: json!({"type":"object","properties":{"query":{"type":"string","description":"Substring or fuzzy query to match against file paths."},"scope":{"type":"object","properties":{"workspace":{"type":"boolean"},"dependencies":{"type":"boolean"}},"required":["workspace","dependencies"],"additionalProperties":false}},"required":["query"],"examples":[{"query":"client","scope":{"workspace":true,"dependencies":false}},{"query":"client","scope":{"workspace":false,"dependencies":true}}]}) },
         ToolDesc { name: "tower_list_dir".into(), description: "List indexed files and synthesized directories under a workspace-relative path.".into(), input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative directory path to list."},"recursive":{"type":"boolean","description":"When true, include descendants rather than only direct children."},"max_depth":{"type":"integer","minimum":1,"description":"Optional positive recursion depth limit; valid only when recursive is true."}},"required":["path"]}) },
@@ -583,6 +583,8 @@ fn ac3_call_tool_dispatches_and_returns_result() {
 #[cfg(target_os = "linux")]
 #[test]
 fn cancelling_an_unlimited_extension_call_reaps_the_child_and_the_next_call_recovers() {
+    use rmcp::service::PeerRequestOptions;
+
     struct ObservedRegistry {
         inner: ExtensionMergedRegistry,
         changes: tokio::sync::watch::Sender<()>,
