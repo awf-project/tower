@@ -227,6 +227,11 @@ impl EventProcessor {
     }
 
     pub fn process_event(&mut self, event: WatchEvent) -> Result<(), crate::ports::PortError> {
+        // Events from ancestor watches outside the workspace need no staging or
+        // index copies; watch refresh and reconciliation run before this call.
+        if self.is_outside_workspace_event(&event) {
+            return Ok(());
+        }
         // Before any staging: the daemon's own runtime files are never
         // indexed, and processing their events would write to the database
         // they hold, which would make another event.
@@ -1040,6 +1045,18 @@ impl EventProcessor {
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
+
+    /// Whether every path of `event` lies outside the workspace root.
+    fn is_outside_workspace_event(&self, event: &WatchEvent) -> bool {
+        match event {
+            WatchEvent::Create(path) | WatchEvent::Modify(path) | WatchEvent::Delete(path) => {
+                self.to_relative(path).is_none()
+            }
+            WatchEvent::Rename { from, to } => {
+                self.to_relative(from).is_none() && self.to_relative(to).is_none()
+            }
+        }
+    }
 
     /// Whether every path of `event` is in the workspace's `.tower/`
     /// directory (the daemon's database, socket, logs and config): a rename
@@ -2873,6 +2890,34 @@ mod tests {
             0,
             "no files must be added for out-of-root events"
         );
+    }
+
+    #[test]
+    fn event_outside_root_skips_publication_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let outside = std::env::temp_dir().join("outside_filtered_event.rs");
+        let (processor, _ws, _idx) = make_processor(root);
+        let publisher = Arc::new(crate::adapters::daemon::CommittedEventPublisher::new(1));
+        let mut processor = processor.with_publication(Some(Arc::clone(&publisher)));
+
+        processor
+            .process_event(WatchEvent::Create(outside.clone()))
+            .unwrap();
+        processor
+            .process_event(WatchEvent::Modify(outside.clone()))
+            .unwrap();
+        processor
+            .process_event(WatchEvent::Delete(outside.clone()))
+            .unwrap();
+        processor
+            .process_event(WatchEvent::Rename {
+                from: outside.clone(),
+                to: outside,
+            })
+            .unwrap();
+
+        assert_eq!(processor.stagings, 0);
     }
 
     /// EV2/Modify: metadata is updated after a Modify event.

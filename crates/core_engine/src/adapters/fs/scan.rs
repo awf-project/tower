@@ -31,13 +31,15 @@
 //!
 //! tower's walker is the source of truth for what gets indexed and is
 //! **deliberately independent of git**: `.gitignore`, `.git/info/exclude` and
-//! the global gitignore are **not** consulted. The sole ignore source is a
+//! the global gitignore are **not** consulted. Ignore rules come from a
 //! dedicated [`.towerignore`](TOWERIGNORE_FILE_NAME) file (same syntax as
-//! `.gitignore`, with `!` negation and cascading per-directory files).
+//! `.gitignore`, with `!` negation and cascading per-directory files), plus an
+//! optional user-level `.towerignore` that every workspace inherits.
 //!
 //! - `.git/` is always skipped (structural, implicit in `WalkBuilder`).
 //! - Hidden files (names starting with `.`) are skipped via `hidden(true)`.
 //! - `.towerignore` patterns are honored via `add_custom_ignore_filename`.
+//! - The user-level `.towerignore` adds base rules; workspace rules override it.
 //! - `.gitignore` / git excludes are explicitly disabled.
 //!
 //! # Restart / no-rescan
@@ -83,6 +85,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::WorkspacePathExclusion;
+use crate::adapters::config::user_towerignore_path;
 use crate::domain::index::InvertedIndex;
 use crate::domain::mutation::is_tmp_artifact;
 use crate::domain::token::tokenize;
@@ -965,13 +968,17 @@ fn ignore_error_path(error: &ignore::Error) -> Option<PathBuf> {
 /// Convention: `eprintln!` is the project's warning channel in this crate (no
 /// `tracing` dependency).
 pub fn warn_if_towerignore_absent(root: &Path) {
-    if !root.join(TOWERIGNORE_FILE_NAME).exists() {
-        eprintln!(
-            "tower: warning — no {TOWERIGNORE_FILE_NAME} found at {}; \
-             indexing all non-hidden files. Run `tower init` to scaffold one.",
-            root.display()
-        );
+    if root.join(TOWERIGNORE_FILE_NAME).exists() {
+        return;
     }
+    if user_towerignore_path().is_some_and(|path| path.is_file()) {
+        return;
+    }
+    eprintln!(
+        "tower: warning — no {TOWERIGNORE_FILE_NAME} found at {}; \
+         indexing all non-hidden files. Run `tower init` to scaffold one.",
+        root.display()
+    );
 }
 
 /// Scaffold a default [`.towerignore`](DEFAULT_TOWERIGNORE) at `root`.

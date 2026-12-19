@@ -617,7 +617,7 @@ fn reconcile_workspace(processor: &mut EventProcessor) -> Result<(), WatcherErro
 ///
 /// Events whose paths are outside `root` are not filtered here — that is the
 /// responsibility of `EventProcessor::to_relative` (UN1/AC5).
-fn raw_to_watch_events(event: Event, _root: &PathBuf) -> Vec<WatchEvent> {
+pub(super) fn raw_to_watch_events(event: Event, _root: &PathBuf) -> Vec<WatchEvent> {
     let paths = event.paths;
 
     match event.kind {
