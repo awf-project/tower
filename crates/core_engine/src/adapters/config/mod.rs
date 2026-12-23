@@ -1231,10 +1231,46 @@ pub fn load_with_user(
 /// `$XDG_CONFIG_HOME/tower/config.toml`, else `~/.config/tower/config.toml`.
 /// `None` when neither variable names a directory.
 pub fn user_config_path() -> Option<PathBuf> {
-    user_config_path_from(env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME"))
+    Some(user_config_dir()?.join("config.toml"))
 }
 
-fn user_config_path_from(
+/// Path of the user-level ignore file, applied before every workspace
+/// `.towerignore`: `$XDG_CONFIG_HOME/tower/.towerignore`, else
+/// `~/.config/tower/.towerignore`. `None` when neither variable names a
+/// directory.
+///
+/// Tests in this crate never observe the developer's own ignore file; they
+/// supply an explicit path to `WorkspacePathExclusion::new_with_user`, or a
+/// spawned test binary opts in with `TOWER_TEST_USER_TOWERIGNORE`.
+pub fn user_towerignore_path() -> Option<PathBuf> {
+    if cfg!(test) || !user_towerignore_enabled() {
+        return None;
+    }
+    user_towerignore_path_from(env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME"))
+}
+
+#[cfg(feature = "testing")]
+fn user_towerignore_enabled() -> bool {
+    env::var_os("TOWER_TEST_USER_TOWERIGNORE").is_some()
+}
+
+#[cfg(not(feature = "testing"))]
+fn user_towerignore_enabled() -> bool {
+    true
+}
+
+fn user_towerignore_path_from(
+    xdg_config_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
+    Some(user_config_dir_from(xdg_config_home, home)?.join(".towerignore"))
+}
+
+fn user_config_dir() -> Option<PathBuf> {
+    user_config_dir_from(env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME"))
+}
+
+fn user_config_dir_from(
     xdg_config_home: Option<OsString>,
     home: Option<OsString>,
 ) -> Option<PathBuf> {
@@ -1247,7 +1283,15 @@ fn user_config_path_from(
         Some(directory) => PathBuf::from(directory),
         None => PathBuf::from(non_empty(home)?).join(".config"),
     };
-    Some(base.join("tower").join("config.toml"))
+    Some(base.join("tower"))
+}
+
+#[cfg(test)]
+fn user_config_path_from(
+    xdg_config_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
+    Some(user_config_dir_from(xdg_config_home, home)?.join("config.toml"))
 }
 
 fn non_empty(value: Option<OsString>) -> Option<OsString> {
@@ -3358,6 +3402,25 @@ mod tests {
         );
         assert_eq!(user_config_path_from(Some("xdg".into()), None), None);
         assert_eq!(user_config_path_from(None, None), None);
+    }
+
+    #[test]
+    fn user_towerignore_path_follows_xdg_then_home() {
+        let xdg = user_towerignore_path_from(Some("/etc/xdg".into()), Some("/home/me".into()));
+        assert_eq!(xdg, Some(PathBuf::from("/etc/xdg/tower/.towerignore")));
+        let home = user_towerignore_path_from(None, Some("/home/me".into()));
+        assert_eq!(
+            home,
+            Some(PathBuf::from("/home/me/.config/tower/.towerignore"))
+        );
+        let relative_xdg = user_towerignore_path_from(Some("xdg".into()), Some("/home/me".into()));
+        assert_eq!(
+            relative_xdg,
+            Some(PathBuf::from("/home/me/.config/tower/.towerignore")),
+            "a relative XDG_CONFIG_HOME is ignored"
+        );
+        assert_eq!(user_towerignore_path_from(Some("xdg".into()), None), None);
+        assert_eq!(user_towerignore_path_from(None, None), None);
     }
 
     #[test]

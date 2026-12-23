@@ -195,6 +195,11 @@ A workspace configuration is not the only source. Tower also reads a user-level 
 key present in both files takes the workspace value, and tables merge key by key. Unknown keys are
 rejected in either file, and the error names the file that holds the key.
 
+Tower reads a user-level ignore file the same way: `$XDG_CONFIG_HOME/tower/.towerignore`, or
+`~/.config/tower/.towerignore` when `XDG_CONFIG_HOME` is unset, empty, or relative. Its patterns use
+the same syntax as a workspace `.towerignore` and apply to every workspace. Rules in a workspace
+`.towerignore`, including `!` negation, override the user-level rules.
+
 Some checks run only after the two files are merged: a dependency root outside the workspace, or
 the LSP supervision margin. When one of them fails, the error names the workspace file, because the
 merged value has no single owner. Relative `[[dependencies.roots]]` paths resolve against the
@@ -207,7 +212,8 @@ and child-process cleanup safeguards remain bounded independently. See
 you relied on a previous implicit limit.
 
 Secrets and generated output should be excluded in `.towerignore` before exposing a workspace to an
-agent. If `.towerignore` is missing, Tower warns and indexes all non-hidden files except `.git/`.
+agent. If the workspace `.towerignore` is missing and no user-level `.towerignore` exists, Tower
+warns and indexes all non-hidden files except `.git/`.
 
 ### Connect an MCP Client
 
@@ -277,7 +283,9 @@ changes, reconciles the eligible filesystem inventory at every daemon startup,
 and serves file/search tools from the repaired index.
 
 **`.towerignore` is the source of truth.** Tower does not inherit `.gitignore`. This keeps the agent
-visibility policy explicit and project-local. On Linux, Tower registers an inotify watch on the
+visibility policy explicit and project-local. A user-level `.towerignore` under the Tower config
+directory supplies defaults for every workspace; workspace rules override it, including with `!`
+negation. On Linux, Tower registers an inotify watch on the
 workspace root and each eligible directory. Excluded subtrees consume no watches. Tower updates
 these subscriptions when directories move or the applicable `.towerignore` changes.
 Language servers such as `rust-analyzer` can register file patterns with Tower through LSP.
