@@ -23,19 +23,24 @@ use core_engine::adapters::config::{QueryableProjects, load};
 use core_engine::adapters::daemon::client::{
     ExternalDaemonClient, ExternalDaemonError, ExternalProjectConnector,
 };
+use core_engine::adapters::daemon::{
+    CapabilityDependency, CapabilityReadiness, ExtensionDependencyPolicy, ReadinessController,
+};
 use core_engine::adapters::fs::WorkspacePathExclusion;
 use core_engine::adapters::fs::dependency_source::FsDependencySource;
 use core_engine::adapters::mcp::diagnostics::NoOpDiagnosticsReader;
+use core_engine::adapters::mcp::extension_control::ExtensionReloadParams;
 use core_engine::adapters::mcp::extension_merged_registry::ExtensionMergedRegistry;
 use core_engine::adapters::mcp::lsp_tools::SubscriptionRegistry;
 use core_engine::adapters::mcp::native_tools::{
-    EXPECTED_NATIVE_TOOL_NAMES, EngineState, NativeToolRegistry,
+    EXPECTED_NATIVE_TOOL_NAMES, EngineState, ExternalAccess, NativeToolRegistry,
 };
 use core_engine::adapters::mcp::project_query::ProjectQueryRegistry;
 use core_engine::adapters::mcp::registry::ToolRegistry;
 use core_engine::adapters::mcp::rmcp_server::TowerMcpHandler;
+use core_engine::adapters::watcher::RenameCoordinator;
 use core_engine::adapters::{InMemoryFs, InMemoryStorage, RealFs};
-use core_engine::domain::extension_host::ExtensionRegistry;
+use core_engine::domain::extension_host::{ExtensionRegistry, NeverCancelled};
 use core_engine::domain::index::InvertedIndex;
 use core_engine::domain::mutation::FileMutationService;
 use core_engine::domain::refactor::{
@@ -507,6 +512,124 @@ fn tools_list_returns_native_tools_with_schemas() {
 
         client.cancel().await.expect("cancel failed");
     });
+}
+
+#[test]
+fn native_tool_surface_includes_extension_reload() {
+    fn ready_controller() -> Arc<ReadinessController> {
+        let readiness = Arc::new(ReadinessController::new(1));
+        readiness
+            .transition_capability(CapabilityDependency::Workspace, CapabilityReadiness::Ready)
+            .unwrap();
+        readiness.close_discovery().unwrap();
+        readiness
+    }
+
+    fn call_reload(registry: &mut dyn ToolRegistry, arguments: Value) -> Value {
+        registry
+            .call("tower_extension_reload", arguments, &NeverCancelled)
+            .expect("preserved constructors must expose a typed fail-closed reload response")
+    }
+
+    fn assert_unknown_extension(response: &Value) {
+        assert_eq!(response["outcome"], "rejected");
+        assert_eq!(response["extension"], "ast");
+        assert_eq!(response["active_build"], Value::Null);
+        assert_eq!(response["active_generation"], Value::Null);
+        assert_eq!(response["reason"]["code"], "unknown_extension");
+        assert_eq!(response["restart_required"], false);
+    }
+
+    let descriptors = NativeToolRegistry::descriptors();
+    let descriptions = NativeToolRegistry::descriptions();
+    let reload_descriptors = descriptors
+        .iter()
+        .filter(|descriptor| descriptor.tool.name == "tower_extension_reload")
+        .collect::<Vec<_>>();
+    assert_eq!(reload_descriptors.len(), 1);
+    let descriptor = reload_descriptors[0];
+    assert_eq!(descriptor.external_access, ExternalAccess::Mutating);
+    assert_eq!(
+        descriptions
+            .iter()
+            .filter(|tool| tool.name == "tower_extension_reload")
+            .count(),
+        1
+    );
+    assert_eq!(
+        descriptors
+            .iter()
+            .map(|descriptor| descriptor.tool.clone())
+            .collect::<Vec<_>>(),
+        descriptions
+    );
+    assert_eq!(
+        EXPECTED_NATIVE_TOOL_NAMES
+            .iter()
+            .filter(|name| **name == "tower_extension_reload")
+            .count(),
+        1
+    );
+    assert_eq!(descriptor.tool.input_schema["type"], "object");
+    assert_eq!(
+        descriptor.tool.input_schema["properties"]["extension"],
+        json!({"type": "string", "minLength": 1})
+    );
+    assert_eq!(
+        descriptor.tool.input_schema["required"],
+        json!(["extension"])
+    );
+    assert_eq!(descriptor.tool.input_schema["additionalProperties"], false);
+    assert_eq!(
+        descriptor.tool.input_schema["examples"],
+        json!([{"extension": "ast"}])
+    );
+
+    let examples = descriptor.tool.input_schema["examples"].as_array().unwrap();
+    for example in examples {
+        let params: ExtensionReloadParams = serde_json::from_value(example.clone()).unwrap();
+        assert_eq!(params.extension, "ast");
+        let mut registry = NativeToolRegistry::new(empty_state());
+        assert_unknown_extension(&call_reload(&mut registry, example.clone()));
+    }
+
+    let mut native_new = NativeToolRegistry::new(empty_state());
+    assert_unknown_extension(&call_reload(&mut native_new, json!({"extension": "ast"})));
+    let mut native_rename = NativeToolRegistry::with_rename_coordinator(
+        empty_state(),
+        Arc::new(RenameCoordinator::default()),
+    );
+    assert_unknown_extension(&call_reload(
+        &mut native_rename,
+        json!({"extension": "ast"}),
+    ));
+
+    let mut merged_new = ExtensionMergedRegistry::new(
+        empty_state(),
+        Arc::new(RwLock::new(ExtensionRegistry::new())),
+    );
+    assert_unknown_extension(&call_reload(&mut merged_new, json!({"extension": "ast"})));
+    let mut merged_rename = ExtensionMergedRegistry::with_rename_coordinator(
+        empty_state(),
+        Arc::new(RwLock::new(ExtensionRegistry::new())),
+        Arc::new(RenameCoordinator::default()),
+    );
+    assert_unknown_extension(&call_reload(
+        &mut merged_rename,
+        json!({"extension": "ast"}),
+    ));
+    let mut merged_readiness = ExtensionMergedRegistry::with_readiness(
+        empty_state(),
+        Arc::new(RwLock::new(ExtensionRegistry::new())),
+        Arc::new(RenameCoordinator::default()),
+        ready_controller(),
+        Arc::new(ExtensionDependencyPolicy::default()),
+        None,
+    );
+    assert_unknown_extension(&call_reload(
+        &mut merged_readiness,
+        json!({"extension": "ast"}),
+    ));
 }
 
 #[test]

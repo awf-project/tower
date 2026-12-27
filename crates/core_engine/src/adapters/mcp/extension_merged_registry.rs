@@ -60,6 +60,7 @@ use crate::adapters::mcp::types::{
 };
 use crate::adapters::mcp::types::{ToolDesc, ToolError};
 use crate::adapters::watcher::RenameCoordinator;
+use crate::application::extension_reload::ReloadCoordinator;
 use crate::domain::extension_host::{ExtensionRegistry, InvokeError};
 
 const CATCH_UP_FENCE_TOOL: &str = "_tower_catch_up_fence";
@@ -128,13 +129,14 @@ impl ToolRegistry for ReadinessAwareRegistry {
         let Some(prepared) = self.context.prepared_if_available() else {
             return project_public_tools(NativeToolRegistry::descriptions(), Vec::new());
         };
-        ExtensionMergedRegistry::with_readiness(
+        ExtensionMergedRegistry::with_readiness_and_reload(
             prepared.state(),
             prepared.extension_registry(),
             prepared.rename_coordinator(),
             self.context.readiness(),
             self.context.dependency_policy(),
             self.context.preparation_timeout(),
+            prepared.reload_coordinator(),
         )
         .list()
     }
@@ -191,13 +193,18 @@ impl ToolRegistry for ReadinessAwareRegistry {
             self.context.wait_prepared(budget)
         }
         .map_err(map_workspace_wait_error)?;
-        ExtensionMergedRegistry::with_readiness(
+        #[cfg(feature = "startup-test-hooks")]
+        if prepared.run_shutdown_reload_test_request(name, &args, cancellation) {
+            return Ok(JsonValue::Null);
+        }
+        ExtensionMergedRegistry::with_readiness_and_reload(
             prepared.state(),
             prepared.extension_registry(),
             prepared.rename_coordinator(),
             self.context.readiness(),
             self.context.dependency_policy(),
             remaining_preparation_budget(budget, started.elapsed()),
+            prepared.reload_coordinator(),
         )
         .call(name, args, cancellation)
     }
@@ -265,8 +272,32 @@ impl ExtensionMergedRegistry {
         dependency_policy: Arc<ExtensionDependencyPolicy>,
         preparation_timeout: Option<Duration>,
     ) -> Self {
+        Self::with_readiness_and_reload(
+            engine_state,
+            extension_host,
+            rename_coordinator,
+            readiness,
+            dependency_policy,
+            preparation_timeout,
+            Arc::new(ReloadCoordinator::unavailable()),
+        )
+    }
+
+    pub(crate) fn with_readiness_and_reload(
+        engine_state: Arc<RwLock<EngineState>>,
+        extension_host: Arc<RwLock<ExtensionRegistry>>,
+        rename_coordinator: Arc<RenameCoordinator>,
+        readiness: Arc<ReadinessController>,
+        dependency_policy: Arc<ExtensionDependencyPolicy>,
+        preparation_timeout: Option<Duration>,
+        reload_coordinator: Arc<ReloadCoordinator>,
+    ) -> Self {
         Self {
-            native: NativeToolRegistry::with_rename_coordinator(engine_state, rename_coordinator),
+            native: NativeToolRegistry::with_reload_coordinator(
+                engine_state,
+                rename_coordinator,
+                reload_coordinator,
+            ),
             extension_host,
             readiness: Some(ReadinessGate {
                 controller: readiness,
@@ -649,13 +680,16 @@ mod tests {
     }
 
     use std::collections::{HashMap, HashSet};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex, RwLock};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use extension_protocol::{ExtensionFault, ExtensionManifest, ToolDecl};
+    use extension_protocol::{
+        Event, ExtensionFault, ExtensionManifest, InitResult, ReloadPolicy, ToolDecl,
+    };
     use serde_json::{Value as JsonValue, json};
 
     use super::{
@@ -673,8 +707,15 @@ mod tests {
     };
     use crate::adapters::mcp::registry::ToolRegistry;
     use crate::adapters::{InMemoryAstIndex, InMemoryFs, InMemoryStorage};
+    use crate::application::extension_reload::{
+        ExtensionContract, PreparedReloadCandidate, ReloadActivation, ReloadBounds,
+        ReloadCandidatePort, ReloadClock, ReloadCoordinator, ReloadEventPort, ReloadFenceToken,
+        ReloadReason, ReloadTarget, ReloadTargetPort, ReloadTargetState,
+    };
     use crate::domain::extension_host::{
-        ExtensionApplicationError, ExtensionCallError, ExtensionRegistry, InvokeError,
+        CancellationSignal, ExtensionApplicationError, ExtensionBuildId, ExtensionCallError,
+        ExtensionGeneration, ExtensionId, ExtensionInstance, ExtensionProcessGeneration,
+        ExtensionRegistry, InvokeError, NeverCancelled,
     };
     use crate::domain::index::InvertedIndex;
     use crate::domain::mutation::compute_content_version;
@@ -694,6 +735,7 @@ mod tests {
             tools,
             events: EventsSection { subscribe: vec![] },
             capabilities: CapabilitiesSection::default(),
+            reload: extension_protocol::ReloadPolicy::Unsupported,
         }
     }
 
@@ -703,6 +745,252 @@ mod tests {
             description: format!("Tool {name}"),
             schema_json: "{}".to_owned(),
         }
+    }
+
+    #[derive(Default)]
+    struct TestCancellation(AtomicBool);
+
+    impl TestCancellation {
+        fn cancel(&self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl CancellationSignal for TestCancellation {
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    struct ReloadableExtension {
+        manifest: ExtensionManifest,
+        initialized: InitResult,
+    }
+
+    impl ExtensionInstance for ReloadableExtension {
+        fn manifest(&self) -> &ExtensionManifest {
+            &self.manifest
+        }
+
+        fn initialized_contract_source(&self) -> Option<(ExtensionManifest, InitResult)> {
+            Some((self.manifest.clone(), self.initialized.clone()))
+        }
+
+        fn call_tool(
+            &mut self,
+            _name: &str,
+            _params: JsonValue,
+            _cancellation: &dyn CancellationSignal,
+        ) -> Result<JsonValue, ExtensionCallError> {
+            Ok(JsonValue::Null)
+        }
+
+        fn deliver_event(&mut self, _event: Event) -> Result<(), ExtensionFault> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    fn reload_sources(name: &str) -> (ExtensionManifest, InitResult) {
+        use extension_protocol::manifest::{CapabilitiesSection, EventsSection};
+
+        let tools = vec![make_tool("inspect")];
+        (
+            ExtensionManifest {
+                name: name.to_owned(),
+                version: "0.1.0".to_owned(),
+                command: vec!["./stub".to_owned()],
+                activation: extension_protocol::Activation::Lazy,
+                tools: tools.clone(),
+                events: EventsSection { subscribe: vec![] },
+                capabilities: CapabilitiesSection::default(),
+                reload: ReloadPolicy::Stateless,
+            },
+            InitResult {
+                tools,
+                events: vec![],
+                capabilities: vec![],
+            },
+        )
+    }
+
+    fn reload_generation(
+        manifest: ExtensionManifest,
+        initialized: InitResult,
+    ) -> ExtensionGeneration {
+        ExtensionGeneration::new(
+            Box::new(ReloadableExtension {
+                manifest,
+                initialized,
+            }),
+            ExtensionBuildId::from_digest([0x0a; 32]),
+            ExtensionProcessGeneration::new(1),
+        )
+    }
+
+    struct CountingTargets {
+        calls: Arc<AtomicUsize>,
+        expected_extension: String,
+        running: Option<(
+            Arc<crate::domain::extension_host::ExtensionSlot>,
+            ExtensionContract,
+        )>,
+        _registry: Option<ExtensionRegistry>,
+    }
+
+    impl ReloadTargetPort for CountingTargets {
+        fn inspect(&self, extension_id: &ExtensionId) -> ReloadTargetState {
+            assert_eq!(extension_id.as_str(), self.expected_extension);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let Some((slot, contract)) = &self.running else {
+                return ReloadTargetState::Unknown;
+            };
+            ReloadTargetState::Running(ReloadTarget {
+                slot: Arc::clone(slot),
+                contract: contract.clone(),
+                build_id: ExtensionBuildId::from_digest([0x0a; 32]),
+                generation: ExtensionProcessGeneration::new(1),
+                state_owned: false,
+            })
+        }
+    }
+
+    struct BlockingCandidates {
+        started: mpsc::Sender<()>,
+        cancellation_observed: mpsc::Sender<()>,
+    }
+
+    impl ReloadCandidatePort for BlockingCandidates {
+        fn prepare(
+            &self,
+            _extension_id: &ExtensionId,
+            _generation: ExtensionProcessGeneration,
+            _initialize_deadline: Instant,
+            cancellation: &dyn CancellationSignal,
+        ) -> Result<Box<dyn PreparedReloadCandidate>, ReloadReason> {
+            self.started.send(()).unwrap();
+            while !cancellation.is_cancelled() {
+                thread::yield_now();
+            }
+            self.cancellation_observed.send(()).unwrap();
+            Err(ReloadReason::CandidateInitializeFailed)
+        }
+
+        fn retire(
+            &self,
+            _generation: ExtensionGeneration,
+            _cleanup_deadline: Instant,
+        ) -> Result<(), ReloadReason> {
+            Err(ReloadReason::CleanupFailed)
+        }
+    }
+
+    struct UnusedCandidates;
+
+    impl ReloadCandidatePort for UnusedCandidates {
+        fn prepare(
+            &self,
+            _extension_id: &ExtensionId,
+            _generation: ExtensionProcessGeneration,
+            _initialize_deadline: Instant,
+            _cancellation: &dyn CancellationSignal,
+        ) -> Result<Box<dyn PreparedReloadCandidate>, ReloadReason> {
+            Err(ReloadReason::CandidateInitializeFailed)
+        }
+
+        fn retire(
+            &self,
+            _generation: ExtensionGeneration,
+            _cleanup_deadline: Instant,
+        ) -> Result<(), ReloadReason> {
+            Err(ReloadReason::CleanupFailed)
+        }
+    }
+
+    struct TestReloadEvents;
+
+    impl ReloadEventPort for TestReloadEvents {
+        fn begin(
+            &self,
+            _extension_id: &ExtensionId,
+            _generation: ExtensionProcessGeneration,
+            _capacity: NonZeroUsize,
+        ) -> Result<ReloadFenceToken, ReloadReason> {
+            Ok(ReloadFenceToken::new(1))
+        }
+
+        fn catch_up(
+            &self,
+            _fence: ReloadFenceToken,
+            _candidate: &dyn PreparedReloadCandidate,
+            _deadline: Instant,
+            _cancellation: &dyn CancellationSignal,
+        ) -> Result<(), ReloadReason> {
+            Err(ReloadReason::CandidateInitializeFailed)
+        }
+
+        fn activate(
+            &self,
+            _fence: ReloadFenceToken,
+            _activation: Arc<ReloadActivation>,
+            _cancellation: &dyn CancellationSignal,
+        ) -> Result<(), ReloadReason> {
+            Err(ReloadReason::CandidateInitializeFailed)
+        }
+
+        fn abort(&self, _fence: ReloadFenceToken) {}
+    }
+
+    struct FixedReloadClock(Instant);
+
+    impl ReloadClock for FixedReloadClock {
+        fn now(&self) -> Instant {
+            self.0
+        }
+
+        fn remaining(&self, deadline: Instant) -> Duration {
+            deadline.saturating_duration_since(self.0)
+        }
+    }
+
+    fn reload_bounds() -> ReloadBounds {
+        ReloadBounds {
+            operation: Duration::from_secs(5),
+            initialize: Duration::from_secs(5),
+            drain: Duration::from_secs(1),
+            event_buffer_capacity: NonZeroUsize::new(8).unwrap(),
+        }
+    }
+
+    fn unknown_reload_coordinator(calls: Arc<AtomicUsize>) -> Arc<ReloadCoordinator> {
+        Arc::new(ReloadCoordinator::new(
+            Arc::new(CountingTargets {
+                calls,
+                expected_extension: "ast".to_owned(),
+                running: None,
+                _registry: None,
+            }),
+            Arc::new(UnusedCandidates),
+            Arc::new(TestReloadEvents),
+            Arc::new(FixedReloadClock(Instant::now())),
+            Some(reload_bounds()),
+        ))
+    }
+
+    fn ready_controller() -> Arc<ReadinessController> {
+        let readiness = Arc::new(ReadinessController::new(1));
+        readiness
+            .transition_capability(CapabilityDependency::Workspace, CapabilityReadiness::Ready)
+            .unwrap();
+        readiness.close_discovery().unwrap();
+        readiness
+    }
+
+    fn assert_unknown_extension(response: &JsonValue) {
+        assert_eq!(response["outcome"], "rejected");
+        assert_eq!(response["extension"], "ast");
+        assert_eq!(response["reason"]["code"], "unknown_extension");
     }
 
     fn expected_tool(
@@ -1006,6 +1294,165 @@ mod tests {
             }
             other => panic!("expected application error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn reload_wiring_constructors_use_the_supplied_coordinator_and_preserve_fail_closed_defaults() {
+        fn call_reload(registry: &mut dyn ToolRegistry) -> JsonValue {
+            registry
+                .call(
+                    "tower_extension_reload",
+                    json!({"extension": "ast"}),
+                    &NeverCancelled,
+                )
+                .expect("an unknown extension is a typed reload response")
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let coordinator = unknown_reload_coordinator(Arc::clone(&calls));
+        let initial_refs = Arc::strong_count(&coordinator);
+        let mut native = NativeToolRegistry::with_reload_coordinator(
+            empty_engine_state(),
+            Arc::new(crate::adapters::watcher::RenameCoordinator::default()),
+            Arc::clone(&coordinator),
+        );
+        assert_eq!(Arc::strong_count(&coordinator), initial_refs + 1);
+        assert_unknown_extension(&call_reload(&mut native));
+
+        let mut merged = ExtensionMergedRegistry::with_readiness_and_reload(
+            empty_engine_state(),
+            empty_ext_registry(),
+            Arc::new(crate::adapters::watcher::RenameCoordinator::default()),
+            ready_controller(),
+            Arc::new(ExtensionDependencyPolicy::default()),
+            None,
+            Arc::clone(&coordinator),
+        );
+        assert_eq!(Arc::strong_count(&coordinator), initial_refs + 2);
+        assert_unknown_extension(&call_reload(&mut merged));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let mut native_new = NativeToolRegistry::new(empty_engine_state());
+        assert_unknown_extension(&call_reload(&mut native_new));
+        let mut native_rename = NativeToolRegistry::with_rename_coordinator(
+            empty_engine_state(),
+            Arc::new(crate::adapters::watcher::RenameCoordinator::default()),
+        );
+        assert_unknown_extension(&call_reload(&mut native_rename));
+
+        let mut merged_new =
+            ExtensionMergedRegistry::new(empty_engine_state(), empty_ext_registry());
+        assert_unknown_extension(&call_reload(&mut merged_new));
+        let mut merged_rename = ExtensionMergedRegistry::with_rename_coordinator(
+            empty_engine_state(),
+            empty_ext_registry(),
+            Arc::new(crate::adapters::watcher::RenameCoordinator::default()),
+        );
+        assert_unknown_extension(&call_reload(&mut merged_rename));
+        let mut merged_readiness = ExtensionMergedRegistry::with_readiness(
+            empty_engine_state(),
+            empty_ext_registry(),
+            Arc::new(crate::adapters::watcher::RenameCoordinator::default()),
+            ready_controller(),
+            Arc::new(ExtensionDependencyPolicy::default()),
+            None,
+        );
+        assert_unknown_extension(&call_reload(&mut merged_readiness));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn native_reload_dispatch_releases_registry_lock_and_propagates_cancellation() {
+        let (manifest, initialized) = reload_sources("ast");
+        let contract = ExtensionContract::from_initialized(&manifest, &initialized).unwrap();
+        let mut target_registry = ExtensionRegistry::new();
+        target_registry
+            .register_generation(reload_generation(manifest, initialized))
+            .unwrap();
+        let slot = target_registry
+            .extension_slot(&ExtensionId::new("ast"))
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = mpsc::channel();
+        let coordinator = Arc::new(ReloadCoordinator::new(
+            Arc::new(CountingTargets {
+                calls: Arc::clone(&calls),
+                expected_extension: "ast".to_owned(),
+                running: Some((slot, contract)),
+                _registry: Some(target_registry),
+            }),
+            Arc::new(BlockingCandidates {
+                started: started_tx,
+                cancellation_observed: cancelled_tx,
+            }),
+            Arc::new(TestReloadEvents),
+            Arc::new(FixedReloadClock(Instant::now())),
+            Some(reload_bounds()),
+        ));
+        let engine_state = empty_engine_state();
+        let extension_host = empty_ext_registry();
+        let readiness = ready_controller();
+        let dependency_policy = Arc::new(ExtensionDependencyPolicy::default());
+        let cancellation = Arc::new(TestCancellation::default());
+        let mut blocking_registry = ExtensionMergedRegistry::with_readiness_and_reload(
+            Arc::clone(&engine_state),
+            Arc::clone(&extension_host),
+            Arc::new(crate::adapters::watcher::RenameCoordinator::default()),
+            Arc::clone(&readiness),
+            Arc::clone(&dependency_policy),
+            None,
+            Arc::clone(&coordinator),
+        );
+        let worker_cancellation = Arc::clone(&cancellation);
+        let worker = thread::spawn(move || {
+            blocking_registry.call(
+                "tower_extension_reload",
+                json!({"extension": "ast"}),
+                worker_cancellation.as_ref(),
+            )
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reload must reach the blocking coordinator");
+        assert!(engine_state.try_write().is_ok());
+        assert!(extension_host.try_write().is_ok());
+        assert_eq!(readiness.snapshot().active_dispatches, 1);
+
+        let mut unrelated = ExtensionMergedRegistry::with_readiness_and_reload(
+            Arc::clone(&engine_state),
+            Arc::clone(&extension_host),
+            Arc::new(crate::adapters::watcher::RenameCoordinator::default()),
+            Arc::clone(&readiness),
+            dependency_policy,
+            None,
+            coordinator,
+        );
+        assert!(
+            unrelated
+                .list()
+                .iter()
+                .any(|tool| tool.name == "tower_extension_reload")
+        );
+        assert_eq!(
+            unrelated
+                .call(
+                    "tower_find_file",
+                    json!({"query": "unrelated"}),
+                    &NeverCancelled,
+                )
+                .unwrap(),
+            json!({"paths": [], "match_kinds": [], "total": 0})
+        );
+
+        cancellation.cancel();
+        cancelled_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the coordinator must observe the caller's cancellation signal");
+        assert!(matches!(worker.join().unwrap(), Err(ToolError::Cancelled)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(readiness.snapshot().active_dispatches, 0);
     }
 
     #[test]

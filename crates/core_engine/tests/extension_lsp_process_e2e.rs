@@ -47,7 +47,7 @@ use core_engine::domain::extension_host::ExtensionCallError;
 use core_engine::domain::mutation::compute_content_version;
 use core_engine::ports::FileSystemPort;
 use extension_protocol::manifest::{Activation, CapabilitiesSection, EventsSection};
-use extension_protocol::{Event, ExtensionManifest, InitResult};
+use extension_protocol::{Event, ExtensionManifest, InitResult, ReloadPolicy};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -979,6 +979,7 @@ fn lsp_manifest(bin: &str) -> ExtensionManifest {
                 "request_apply_edits".to_owned(),
             ],
         },
+        reload: ReloadPolicy::Unsupported,
     }
 }
 

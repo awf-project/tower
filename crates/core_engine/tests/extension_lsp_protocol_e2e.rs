@@ -30,7 +30,7 @@ use core_engine::domain::workspace::ProjectWorkspace;
 use core_engine::domain::{ExtensionInstance, FileId, RelativePath};
 use core_engine::ports::ExtensionHostPort;
 use extension_protocol::manifest::{CapabilitiesSection, EventsSection};
-use extension_protocol::{Event, ExtensionFault, ExtensionManifest, ToolDecl};
+use extension_protocol::{Event, ExtensionFault, ExtensionManifest, ReloadPolicy, ToolDecl};
 use serde_json::Value;
 
 // ── Fake ExtensionInstance ────────────────────────────────────────────────────
@@ -63,6 +63,7 @@ impl RecordingExtension {
                     subscribe: subscriptions.into_iter().map(str::to_owned).collect(),
                 },
                 capabilities: CapabilitiesSection::default(),
+                reload: ReloadPolicy::Unsupported,
             },
             events: Arc::clone(&events),
         };

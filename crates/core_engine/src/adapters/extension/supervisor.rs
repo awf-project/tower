@@ -28,15 +28,286 @@
 
 #![forbid(unsafe_code)]
 
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use extension_protocol::{ExtensionFault, ExtensionManifest};
+use extension_protocol::{
+    ExtensionFault, ExtensionManifest, InitResult, ProtocolError, TimeoutDetail,
+};
 use serde_json::Value;
 
+use super::discovery::{
+    ExtensionSourceCatalog, PinnedExecutable, ReloadMilestone, ReloadSourceError,
+    record_reload_milestone,
+};
 use super::host_deps::HostDeps;
-use super::sidecar::SidecarHostAdapter;
-use crate::domain::ExtensionInstance;
-use crate::domain::extension_host::ExtensionCallError;
+use super::sidecar::{PreparedSidecarControl, SidecarHostAdapter, SidecarSpawnError};
+use crate::application::extension_reload::{
+    ContractField, PreparedReloadCandidate, ReloadCandidatePort, ReloadReason,
+};
+use crate::domain::extension_host::{
+    ExtensionBuildId, ExtensionCallError, ExtensionGeneration, ExtensionId,
+    ExtensionProcessGeneration, ExtensionSlot, WeakExtensionSlot,
+};
+use crate::domain::{CancellationSignal, ExtensionInstance};
+
+#[allow(dead_code)]
+#[derive(PartialEq, thiserror::Error)]
+#[error("reload candidate preparation failed")]
+pub(crate) enum CandidatePreparationError {
+    Spawn(ExtensionFault),
+    Initialize(ExtensionFault),
+    InitializeTimeout(TimeoutDetail),
+    Exited,
+    Protocol(ProtocolError),
+    MutationDenied,
+    Cleanup(ExtensionFault),
+}
+
+impl std::fmt::Debug for CandidatePreparationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let variant = match self {
+            Self::Spawn(_) => "Spawn",
+            Self::Initialize(_) => "Initialize",
+            Self::InitializeTimeout(_) => "InitializeTimeout",
+            Self::Exited => "Exited",
+            Self::Protocol(_) => "Protocol",
+            Self::MutationDenied => "MutationDenied",
+            Self::Cleanup(_) => "Cleanup",
+        };
+        formatter.write_str(variant)
+    }
+}
+
+impl From<SidecarSpawnError> for CandidatePreparationError {
+    fn from(error: SidecarSpawnError) -> Self {
+        match error {
+            SidecarSpawnError::Spawn(fault) => Self::Spawn(fault),
+            SidecarSpawnError::Initialize(fault) => Self::Initialize(fault),
+            SidecarSpawnError::InitializeTimeout(detail) => Self::InitializeTimeout(detail),
+            SidecarSpawnError::Protocol(error) => Self::Protocol(error),
+            SidecarSpawnError::Exited => Self::Exited,
+            SidecarSpawnError::MutationDenied => Self::MutationDenied,
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn preparation_reason(error: CandidatePreparationError) -> ReloadReason {
+    match error {
+        CandidatePreparationError::Spawn(_) => ReloadReason::CandidateCrashed,
+        CandidatePreparationError::Initialize(_) | CandidatePreparationError::Protocol(_) => {
+            ReloadReason::CandidateInitializeFailed
+        }
+        CandidatePreparationError::InitializeTimeout(_) => {
+            ReloadReason::CandidateInitializeTimedOut
+        }
+        CandidatePreparationError::Exited => ReloadReason::CandidateExited,
+        CandidatePreparationError::MutationDenied => ReloadReason::MutationDenied,
+        CandidatePreparationError::Cleanup(_) => ReloadReason::CleanupFailed,
+    }
+}
+
+#[allow(dead_code)]
+fn reload_source_reason(error: ReloadSourceError) -> ReloadReason {
+    match error {
+        ReloadSourceError::UnknownExtension => ReloadReason::UnknownExtension,
+        ReloadSourceError::Disabled => ReloadReason::Disabled,
+        ReloadSourceError::IdentityChanged => {
+            ReloadReason::ContractMismatch(ContractField::Identity)
+        }
+        ReloadSourceError::SourceUnreadable { .. }
+        | ReloadSourceError::ManifestInvalid { .. }
+        | ReloadSourceError::CommandResolutionFailed { .. }
+        | ReloadSourceError::ExecutableUnreadable { .. }
+        | ReloadSourceError::SnapshotIo { .. }
+        | ReloadSourceError::SnapshotPublish { .. } => ReloadReason::CandidateInitializeFailed,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) struct SidecarReloadCandidateAdapter {
+    sources: Arc<dyn ReloadSourceProvider>,
+    staging_dir: PathBuf,
+    preparer: Arc<dyn ReloadCandidatePreparer>,
+}
+
+#[allow(dead_code)]
+pub(crate) trait ReloadSourceProvider: Send + Sync {
+    fn reload_source(
+        &self,
+        extension_id: &ExtensionId,
+        staging_dir: &std::path::Path,
+    ) -> Result<(ExtensionManifest, PinnedExecutable), ReloadSourceError>;
+}
+
+impl ReloadSourceProvider for ExtensionSourceCatalog {
+    fn reload_source(
+        &self,
+        extension_id: &ExtensionId,
+        staging_dir: &std::path::Path,
+    ) -> Result<(ExtensionManifest, PinnedExecutable), ReloadSourceError> {
+        ExtensionSourceCatalog::reload_source(self, extension_id, staging_dir)
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) trait ReloadCandidatePreparer: Send + Sync {
+    fn prepare_candidate(
+        &self,
+        manifest: ExtensionManifest,
+        pinned: PinnedExecutable,
+        generation: ExtensionProcessGeneration,
+        deadline: Instant,
+        cancellation: &dyn CancellationSignal,
+    ) -> Result<SidecarPreparedReloadCandidate, CandidatePreparationError>;
+}
+
+#[allow(dead_code)]
+struct SupervisedCandidatePreparer {
+    deps: HostDeps,
+    request_timeout: Option<Duration>,
+    extension_config: Option<Value>,
+}
+
+impl ReloadCandidatePreparer for SupervisedCandidatePreparer {
+    fn prepare_candidate(
+        &self,
+        manifest: ExtensionManifest,
+        pinned: PinnedExecutable,
+        generation: ExtensionProcessGeneration,
+        deadline: Instant,
+        cancellation: &dyn CancellationSignal,
+    ) -> Result<SidecarPreparedReloadCandidate, CandidatePreparationError> {
+        ExtensionSupervisor::new(
+            manifest.clone(),
+            self.deps.clone(),
+            self.request_timeout,
+            self.extension_config.clone(),
+        )
+        .prepare_reload_candidate(manifest, pinned, generation, deadline, cancellation)
+    }
+}
+
+#[allow(dead_code)]
+impl SidecarReloadCandidateAdapter {
+    pub(crate) fn new<T>(
+        sources: Arc<ExtensionSourceCatalog>,
+        staging_dir: PathBuf,
+        deps: HostDeps,
+        request_timeout: T,
+        extension_config: Option<Value>,
+    ) -> Self
+    where
+        T: Into<Option<Duration>>,
+    {
+        Self {
+            sources,
+            staging_dir,
+            preparer: Arc::new(SupervisedCandidatePreparer {
+                deps,
+                request_timeout: request_timeout.into(),
+                extension_config,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ports(
+        sources: Arc<dyn ReloadSourceProvider>,
+        staging_dir: PathBuf,
+        preparer: Arc<dyn ReloadCandidatePreparer>,
+    ) -> Self {
+        Self {
+            sources,
+            staging_dir,
+            preparer,
+        }
+    }
+}
+
+impl ReloadCandidatePort for SidecarReloadCandidateAdapter {
+    fn prepare(
+        &self,
+        extension_id: &ExtensionId,
+        generation: ExtensionProcessGeneration,
+        initialize_deadline: Instant,
+        cancellation: &dyn CancellationSignal,
+    ) -> Result<Box<dyn PreparedReloadCandidate>, ReloadReason> {
+        let (manifest, pinned) = self
+            .sources
+            .reload_source(extension_id, &self.staging_dir)
+            .map_err(reload_source_reason)?;
+        self.preparer
+            .prepare_candidate(
+                manifest,
+                pinned,
+                generation,
+                initialize_deadline,
+                cancellation,
+            )
+            .map(|candidate| Box::new(candidate) as Box<dyn PreparedReloadCandidate>)
+            .map_err(preparation_reason)
+    }
+
+    fn retire(
+        &self,
+        generation: ExtensionGeneration,
+        cleanup_deadline: Instant,
+    ) -> Result<(), ReloadReason> {
+        generation
+            .shutdown_until(cleanup_deadline)
+            .map_err(|_| ReloadReason::CleanupFailed)
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) struct SidecarPreparedReloadCandidate {
+    manifest: ExtensionManifest,
+    initialized: InitResult,
+    generation: ExtensionGeneration,
+    control: PreparedSidecarControl,
+}
+
+#[cfg(test)]
+impl SidecarPreparedReloadCandidate {
+    pub(crate) fn control(&self) -> PreparedSidecarControl {
+        self.control.clone()
+    }
+}
+
+impl PreparedReloadCandidate for SidecarPreparedReloadCandidate {
+    fn contract_source(&self) -> (&ExtensionManifest, &InitResult) {
+        (&self.manifest, &self.initialized)
+    }
+
+    fn build_id(&self) -> &ExtensionBuildId {
+        self.generation.build_id()
+    }
+
+    fn generation(&self) -> ExtensionProcessGeneration {
+        self.generation.generation()
+    }
+
+    fn routing_instance(&self) -> Arc<std::sync::Mutex<Box<dyn ExtensionInstance>>> {
+        self.generation.routing_instance()
+    }
+
+    fn is_alive(&mut self) -> bool {
+        self.control.is_alive()
+    }
+
+    fn into_generation(self: Box<Self>) -> ExtensionGeneration {
+        self.generation
+    }
+
+    fn cleanup(self: Box<Self>, cleanup_deadline: Instant) -> Result<(), ReloadReason> {
+        self.generation
+            .shutdown_until(cleanup_deadline)
+            .map_err(|_| ReloadReason::CleanupFailed)
+    }
+}
 
 // ── Backoff constants ─────────────────────────────────────────────────────────
 
@@ -101,7 +372,7 @@ enum RespawnState {
 /// use core_engine::adapters::extension::HostDeps;
 /// use core_engine::adapters::{InMemoryAstIndex, InMemoryFs};
 /// use core_engine::adapters::formatter::NoOpFormatQueue;
-/// use extension_protocol::ExtensionManifest;
+/// use extension_protocol::{ExtensionManifest, ReloadPolicy};
 /// use extension_protocol::manifest::{Activation, CapabilitiesSection, EventsSection};
 ///
 /// let manifest = ExtensionManifest {
@@ -109,6 +380,7 @@ enum RespawnState {
 ///     version: "0.1.0".to_owned(),
 ///     command: vec!["/usr/bin/my-ext".to_owned()],
 ///     activation: Activation::Lazy,
+///     reload: ReloadPolicy::Unsupported,
 ///     tools: vec![],
 ///     events: EventsSection::default(),
 ///     capabilities: CapabilitiesSection::default(),
@@ -139,6 +411,17 @@ pub struct ExtensionSupervisor {
     respawn_state: RespawnState,
     /// Monotonically increasing count of consecutive faults (for backoff).
     consecutive_faults: u32,
+    /// Reload generations publish supervisor restarts through their owning slot.
+    reload_supervision: Arc<std::sync::Mutex<Option<ReloadSupervision>>>,
+    /// Host-owned immutable executable snapshot retained across every restart.
+    pinned_executable: Option<Arc<PinnedExecutable>>,
+}
+
+#[derive(Clone)]
+struct ReloadSupervision {
+    slot: WeakExtensionSlot,
+    build_id: ExtensionBuildId,
+    generation: ExtensionProcessGeneration,
 }
 
 impl std::fmt::Debug for ExtensionSupervisor {
@@ -178,7 +461,165 @@ impl ExtensionSupervisor {
             instance: None,
             respawn_state: RespawnState::Ready,
             consecutive_faults: 0,
+            reload_supervision: Arc::new(std::sync::Mutex::new(None)),
+            pinned_executable: None,
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn new_pinned<T>(
+        manifest: ExtensionManifest,
+        deps: HostDeps,
+        request_timeout: T,
+        extension_config: Option<Value>,
+        pinned_executable: PinnedExecutable,
+    ) -> Self
+    where
+        T: Into<Option<Duration>>,
+    {
+        let mut supervisor = Self::new(manifest, deps, request_timeout, extension_config);
+        supervisor.pinned_executable = Some(Arc::new(pinned_executable));
+        supervisor
+    }
+
+    pub(crate) fn new_pinned_active<T>(
+        manifest: ExtensionManifest,
+        deps: HostDeps,
+        request_timeout: T,
+        extension_config: Option<Value>,
+        pinned_executable: PinnedExecutable,
+    ) -> Result<Self, ExtensionFault>
+    where
+        T: Into<Option<Duration>>,
+    {
+        let mut supervisor = Self::new_pinned(
+            manifest,
+            deps,
+            request_timeout,
+            extension_config,
+            pinned_executable,
+        );
+        supervisor.ensure_instance()?;
+        Ok(supervisor)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn prepare_reload_candidate(
+        &self,
+        manifest: ExtensionManifest,
+        pinned_executable: PinnedExecutable,
+        generation: ExtensionProcessGeneration,
+        deadline: Instant,
+        cancellation: &dyn CancellationSignal,
+    ) -> Result<SidecarPreparedReloadCandidate, CandidatePreparationError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(CandidatePreparationError::InitializeTimeout(
+                TimeoutDetail {
+                    operation: "initialize".to_owned(),
+                    layer: "host".to_owned(),
+                    budget_ms: 0,
+                },
+            ));
+        }
+
+        let pinned_executable = Arc::new(pinned_executable);
+        let build_id = pinned_executable.build_id().clone();
+        let request_timeout = deadline.duration_since(now);
+        record_reload_milestone(ReloadMilestone::Spawn).map_err(|_| {
+            CandidatePreparationError::Initialize(ExtensionFault::ProtocolError {
+                message: "reload milestone recorder failed".to_owned(),
+            })
+        })?;
+        let (instance, control) = SidecarHostAdapter::spawn_pre_activation(
+            manifest.clone(),
+            self.clone_deps(),
+            request_timeout,
+            self.extension_config.clone(),
+            Arc::clone(&pinned_executable),
+            cancellation,
+        )
+        .map_err(CandidatePreparationError::from)?;
+        let (_, initialized) = instance.initialized_contract_source().ok_or_else(|| {
+            CandidatePreparationError::Initialize(ExtensionFault::ProtocolError {
+                message: "initialized contract source unavailable".to_owned(),
+            })
+        })?;
+        let mut supervisor = Self::new(
+            manifest.clone(),
+            self.clone_deps(),
+            self.request_timeout,
+            self.extension_config.clone(),
+        );
+        supervisor.pinned_executable = Some(pinned_executable);
+        supervisor.instance = Some(instance);
+        let reload_supervision = Arc::clone(&supervisor.reload_supervision);
+        let activation_control = control.clone();
+        let activation_build = build_id.clone();
+        let activation_generation = generation;
+        let generation = ExtensionGeneration::new(Box::new(supervisor), build_id, generation)
+            .with_activation(Arc::new(move |slot| {
+                *reload_supervision
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = Some(ReloadSupervision {
+                    slot,
+                    build_id: activation_build.clone(),
+                    generation: activation_generation,
+                });
+                activation_control.activate();
+            }));
+        Ok(SidecarPreparedReloadCandidate {
+            manifest,
+            initialized,
+            generation,
+            control,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn retire_generation(
+        &self,
+        generation: ExtensionGeneration,
+        deadline: Instant,
+    ) -> Result<(), CandidatePreparationError> {
+        generation
+            .shutdown_until(deadline)
+            .map_err(CandidatePreparationError::Cleanup)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_reload_supervision(
+        self,
+        slot: Arc<ExtensionSlot>,
+        build_id: ExtensionBuildId,
+        generation: ExtensionProcessGeneration,
+    ) -> Self {
+        *self
+            .reload_supervision
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(ReloadSupervision {
+            slot: slot.downgrade(),
+            build_id,
+            generation,
+        });
+        self
+    }
+
+    pub(crate) fn reload_activation(
+        &self,
+        build_id: ExtensionBuildId,
+        generation: ExtensionProcessGeneration,
+    ) -> Arc<dyn Fn(WeakExtensionSlot) + Send + Sync> {
+        let reload_supervision = Arc::clone(&self.reload_supervision);
+        Arc::new(move |slot| {
+            *reload_supervision
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(ReloadSupervision {
+                slot,
+                build_id: build_id.clone(),
+                generation,
+            });
+        })
     }
 
     /// Ensure a live instance is available, respawning if necessary.
@@ -204,12 +645,23 @@ impl ExtensionSupervisor {
         }
 
         // Attempt a spawn.
-        match SidecarHostAdapter::spawn(
-            self.manifest.clone(),
-            self.clone_deps(),
-            self.request_timeout,
-            self.extension_config.clone(),
-        ) {
+        let spawn_result = if let Some(pinned) = &self.pinned_executable {
+            SidecarHostAdapter::spawn_pinned(
+                self.manifest.clone(),
+                self.clone_deps(),
+                self.request_timeout,
+                self.extension_config.clone(),
+                Arc::clone(pinned),
+            )
+        } else {
+            SidecarHostAdapter::spawn(
+                self.manifest.clone(),
+                self.clone_deps(),
+                self.request_timeout,
+                self.extension_config.clone(),
+            )
+        };
+        match spawn_result {
             Ok(instance) => {
                 self.instance = Some(instance);
                 self.respawn_state = RespawnState::Ready;
@@ -252,11 +704,56 @@ impl ExtensionSupervisor {
             agent_memory_namespace: self.deps.agent_memory_namespace.clone(),
         }
     }
+
+    fn publish_supervised_generation(&mut self) {
+        let Some(supervision) = self
+            .reload_supervision
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        let Some(slot) = supervision.slot.upgrade() else {
+            return;
+        };
+        let Some(next_value) = supervision.generation.get().checked_add(1) else {
+            return;
+        };
+        let next_generation = ExtensionProcessGeneration::new(next_value);
+        let current = slot.current_generation();
+        if current.build_id() != &supervision.build_id {
+            return;
+        }
+        let replacement = current.with_process_generation(next_generation);
+        if slot
+            .supervise_generation(supervision.generation, replacement)
+            .is_ok()
+        {
+            let mut configured = self
+                .reload_supervision
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(configured) = configured.as_mut()
+                && configured.generation == supervision.generation
+            {
+                configured.generation = next_generation;
+            }
+            self.consecutive_faults = 0;
+            self.respawn_state = RespawnState::Ready;
+        }
+    }
 }
 
 impl ExtensionInstance for ExtensionSupervisor {
     fn manifest(&self) -> &ExtensionManifest {
         &self.manifest
+    }
+
+    fn initialized_contract_source(&self) -> Option<(ExtensionManifest, InitResult)> {
+        self.instance
+            .as_ref()
+            .and_then(|instance| instance.initialized_contract_source())
     }
 
     fn call_tool(
@@ -268,7 +765,10 @@ impl ExtensionInstance for ExtensionSupervisor {
         if cancellation.is_cancelled() {
             return Err(ExtensionCallError::Cancelled);
         }
-        self.ensure_instance().map_err(ExtensionCallError::Fault)?;
+        if let Err(fault) = self.ensure_instance() {
+            self.publish_supervised_generation();
+            return Err(ExtensionCallError::Fault(fault));
+        }
 
         let result = self
             .instance
@@ -285,13 +785,19 @@ impl ExtensionInstance for ExtensionSupervisor {
                 self.instance = None;
                 self.respawn_state = RespawnState::Ready;
             }
-            Err(ExtensionCallError::Fault(_)) => self.record_fault(),
+            Err(ExtensionCallError::Fault(_)) => {
+                self.record_fault();
+                self.publish_supervised_generation();
+            }
         }
         result
     }
 
     fn deliver_event(&mut self, event: extension_protocol::Event) -> Result<(), ExtensionFault> {
-        self.ensure_instance()?;
+        if let Err(fault) = self.ensure_instance() {
+            self.publish_supervised_generation();
+            return Err(fault);
+        }
 
         let result = self
             .instance
@@ -301,7 +807,10 @@ impl ExtensionInstance for ExtensionSupervisor {
 
         match &result {
             Ok(()) => self.record_success(),
-            Err(_) => self.record_fault(),
+            Err(_) => {
+                self.record_fault();
+                self.publish_supervised_generation();
+            }
         }
         result
     }
@@ -309,6 +818,14 @@ impl ExtensionInstance for ExtensionSupervisor {
     fn shutdown(&mut self) {
         if let Some(mut inst) = self.instance.take() {
             inst.shutdown();
+        }
+    }
+
+    fn shutdown_until(&mut self, deadline: Instant) -> Result<(), ExtensionFault> {
+        if let Some(mut instance) = self.instance.take() {
+            instance.shutdown_until(deadline)
+        } else {
+            Ok(())
         }
     }
 }

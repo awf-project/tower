@@ -20,8 +20,9 @@
 use extension_protocol::ToolDecl;
 use serde_json::Value;
 
-use crate::domain::extension_host::{ExtensionId, InvokeError};
+use crate::domain::extension_host::{ExtensionId, ExtensionSlot, InvokeError};
 use crate::domain::{CancellationSignal, FileId, RelativePath};
+use std::sync::Arc;
 
 /// Extension host lifecycle hook and tool-routing contract.
 ///
@@ -94,6 +95,10 @@ pub trait ExtensionHostPort {
         _cancellation: &dyn CancellationSignal,
     ) -> Result<Value, InvokeError> {
         Err(InvokeError::ToolNotFound(tool_name.to_owned()))
+    }
+
+    fn extension_slot(&self, _extension_id: &ExtensionId) -> Option<Arc<ExtensionSlot>> {
+        None
     }
 }
 

@@ -10,7 +10,7 @@
 .PHONY: help
 .PHONY: build release
 .PHONY: run
-.PHONY: test semantic-index-durability-real-disk text-search-benchmark extension-cli-benchmark release-extension-validation-performance
+.PHONY: test semantic-index-durability-real-disk text-search-benchmark extension-cli-benchmark extension-reload-benchmark release-extension-validation-performance
 .PHONY: quality fmt fmt-check clippy deny
 .PHONY: dist install install-extensions
 .PHONY: clean
@@ -93,6 +93,15 @@ extension-cli-benchmark: ## Run the ignored release extension package-check benc
 	uname -a
 	cargo test -p core_engine --test extension_cli_benchmark --release --locked -- --list --ignored --color never
 	cargo test -p core_engine --test extension_cli_benchmark --release --locked -- --exact --ignored --nocapture --format pretty --color never package_check_with_one_hundred_tools_meets_local_budget
+
+extension-reload-benchmark: ## Run the ignored release extension reload stress and latency gates
+	cargo build --release --workspace --bins --features core_engine/startup-test-hooks
+	cargo test -p core_engine --features startup-test-hooks --release --test extension_reload_benchmark -- --ignored --list | grep -Fx "repeated_reload_preserves_exactly_once_and_cleanup: test"
+	cargo test -p core_engine --features startup-test-hooks --release --test extension_reload_benchmark -- --ignored --list | grep -Fx "reload_keeps_unrelated_extension_latency_within_budget: test"
+	cargo test -p core_engine --features startup-test-hooks --release --test extension_reload_benchmark repeated_reload_preserves_exactly_once_and_cleanup -- --ignored --exact --nocapture
+	cargo test -p core_engine --features startup-test-hooks --release --test extension_reload_benchmark reload_keeps_unrelated_extension_latency_within_budget -- --ignored --exact --nocapture
+	cargo test -p core_engine --features startup-test-hooks --release --test mcp_extension_reload -- --exact --list | grep -Fx "reloads_one_extension_while_two_clients_remain_connected: test"
+	TOWER_RELOAD_SIDECARS=20 cargo test --release -p core_engine --features startup-test-hooks --test mcp_extension_reload reloads_one_extension_while_two_clients_remain_connected -- --exact --nocapture
 
 release-extension-validation-performance:
 	sh scripts/tests/verify_release_extensions.sh --exact release_extension_validation_completes_within_sixty_seconds

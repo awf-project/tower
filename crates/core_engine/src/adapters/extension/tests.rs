@@ -25,17 +25,20 @@ use std::{
 
 use serde_json::json;
 
+use super::discovery::{ExtensionInitConfigMap, load_extensions_with_register};
 use super::host_deps::{ApplyEditsHostPort, HostDeps, UnsupportedApplyEditsHost};
 use super::sidecar::{SidecarHostAdapter, with_request_timeout_test_cap};
 use super::supervisor::ExtensionSupervisor;
 use crate::adapters::cli::GlobalOpts;
 use crate::adapters::config::TowerConfig;
 use crate::adapters::daemon::engine::build_engine;
-use crate::adapters::formatter::NoOpFormatQueue;
+use crate::adapters::formatter::{EnqueueResult, FormatQueuePort, NoOpFormatQueue};
 use crate::adapters::mcp::extension_merged_registry::ExtensionMergedRegistry;
 use crate::adapters::mcp::registry::ToolRegistry;
 use crate::adapters::{InMemoryAstIndex, InMemoryFs, RealFs};
-use crate::domain::extension_host::{ExtensionApplicationError, ExtensionCallError};
+use crate::domain::extension_host::{
+    ExtensionApplicationError, ExtensionCallError, ExtensionId, ExtensionProcessGeneration,
+};
 use crate::domain::mutation::compute_content_version;
 use crate::domain::{DomainError, ExtensionInstance, RelativePath};
 use crate::ports::inbound::{
@@ -45,7 +48,7 @@ use crate::ports::inbound::{
 use crate::ports::{
     AgentMemoryGetRequest, AgentMemoryGetResult, AgentMemoryNamespace, AgentMemoryScanRequest,
     AgentMemoryScanResult, AgentMemoryStorageError, AgentMemoryStoragePort,
-    AgentMemoryTransactionOutcome, AgentMemoryTransactionRequest, FileSystemPort,
+    AgentMemoryTransactionOutcome, AgentMemoryTransactionRequest, AstIndexPort, FileSystemPort,
 };
 use extension_protocol::manifest::{Activation, CapabilitiesSection, EventsSection};
 use extension_protocol::{Capability, ExtensionFault, ExtensionManifest};
@@ -340,6 +343,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"type":"Ack"}}'
         capabilities: CapabilitiesSection {
             required: vec!["agent_memory_storage".to_owned()],
         },
+        reload: extension_protocol::ReloadPolicy::Unsupported,
     };
 
     match SidecarHostAdapter::spawn(manifest, make_deps(InMemoryFs::new()), TEST_TIMEOUT, None) {
@@ -652,6 +656,7 @@ fn make_manifest(bin: &str, caps: Vec<String>) -> ExtensionManifest {
         tools: vec![], // populated by initialize handshake
         events: EventsSection::default(),
         capabilities: CapabilitiesSection { required: caps },
+        reload: extension_protocol::ReloadPolicy::Unsupported,
     }
 }
 
@@ -834,6 +839,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"type":"Ack"}}}}'
         tools: vec![],
         events: EventsSection::default(),
         capabilities: CapabilitiesSection::default(),
+        reload: extension_protocol::ReloadPolicy::Unsupported,
     }
 }
 
@@ -861,6 +867,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"type":"Ack"}}}}'
         tools: vec![],
         events: EventsSection::default(),
         capabilities: CapabilitiesSection::default(),
+        reload: extension_protocol::ReloadPolicy::Unsupported,
     }
 }
 
@@ -904,6 +911,7 @@ esac
         tools: vec![],
         events: EventsSection::default(),
         capabilities: CapabilitiesSection::default(),
+        reload: extension_protocol::ReloadPolicy::Unsupported,
     };
     let mut instance =
         SidecarHostAdapter::spawn(manifest, make_deps(InMemoryFs::new()), TEST_TIMEOUT, None)
@@ -971,6 +979,7 @@ if shutdown:
         tools: vec![],
         events: EventsSection::default(),
         capabilities: CapabilitiesSection { required: caps },
+        reload: extension_protocol::ReloadPolicy::Unsupported,
     }
 }
 
@@ -1167,6 +1176,7 @@ fn sidecar_host_adapter_do_initialize_can_populate_the_new_field_without_changin
         tools: vec![],
         events: EventsSection::default(),
         capabilities: CapabilitiesSection::default(),
+        reload: extension_protocol::ReloadPolicy::Unsupported,
     };
     let deps = make_deps(InMemoryFs::new());
 
@@ -1208,6 +1218,7 @@ fn sidecar_host_adapter_initialize_surfaces_extension_config_validation_errors()
         tools: vec![],
         events: EventsSection::default(),
         capabilities: CapabilitiesSection::default(),
+        reload: extension_protocol::ReloadPolicy::Unsupported,
     };
     let deps = make_deps(InMemoryFs::new());
 
@@ -1264,6 +1275,7 @@ fn spawn_with_config_reaps_child_when_initialize_is_rejected() {
         tools: vec![],
         events: EventsSection::default(),
         capabilities: CapabilitiesSection::default(),
+        reload: extension_protocol::ReloadPolicy::Unsupported,
     };
     let deps = make_deps(InMemoryFs::new());
 
@@ -1676,6 +1688,7 @@ fn ac4_protocol_version_mismatch_is_rejected() {
         tools: vec![],
         events: EventsSection::default(),
         capabilities: CapabilitiesSection::default(),
+        reload: extension_protocol::ReloadPolicy::Unsupported,
     };
     let deps = make_deps(InMemoryFs::new());
 
@@ -2507,4 +2520,164 @@ fn invalid_direct_sidecar_budgets_are_rejected_before_spawn() {
             }
         );
     }
+}
+
+#[derive(Default)]
+struct RecordingCandidateFormatQueue {
+    calls: AtomicUsize,
+}
+
+impl FormatQueuePort for RecordingCandidateFormatQueue {
+    fn enqueue(&self, _path: String) -> EnqueueResult {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        EnqueueResult::Accepted
+    }
+}
+
+fn pin_reload_test_sidecar(
+    root: &Path,
+    name: &str,
+    script: &str,
+    arguments: Vec<String>,
+    capabilities: Vec<String>,
+) -> (ExtensionManifest, super::discovery::PinnedExecutable) {
+    let extension_dir = root.join(name);
+    fs::create_dir_all(&extension_dir).expect("create reload extension directory");
+    let executable = extension_dir.join("sidecar");
+    fs::write(&executable, script).expect("write reload sidecar");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o751))
+            .expect("make reload sidecar executable");
+    }
+    let mut command = vec!["./sidecar".to_owned()];
+    command.extend(arguments);
+    let manifest = ExtensionManifest {
+        name: name.to_owned(),
+        version: "0.1.0".to_owned(),
+        command,
+        activation: Activation::Lazy,
+        tools: vec![],
+        events: EventsSection::default(),
+        capabilities: CapabilitiesSection {
+            required: capabilities,
+        },
+        reload: extension_protocol::ReloadPolicy::Stateless,
+    };
+    fs::write(
+        extension_dir.join("extension.toml"),
+        toml::to_string(&manifest).expect("serialize reload manifest"),
+    )
+    .expect("write reload manifest");
+
+    let catalog = load_extensions_with_register(
+        &[root.to_path_buf()],
+        make_deps(InMemoryFs::new()),
+        None::<Duration>,
+        &[],
+        &ExtensionInitConfigMap::new(),
+        |_, _, _| {},
+    );
+    catalog
+        .reload_source(&ExtensionId::new(name), &root.join("pins"))
+        .expect("pin reload sidecar")
+}
+
+#[test]
+fn candidate_mutating_host_calls_are_denied_before_activation() {
+    let workspace = tempfile::tempdir().expect("create reload fixture root");
+    let responses = workspace.path().join("host-call-responses.jsonl");
+    let script = r#"#!/bin/sh
+read -r initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":101,"method":"index/put","params":{"key":"candidate","bytes":[1]}}'
+read -r response; printf '%s\n' "$response" >> "$1"
+printf '%s\n' '{"jsonrpc":"2.0","id":102,"method":"workspace/requestFormat","params":{"type":"RequestFormat","path":"src/lib.rs"}}'
+read -r response; printf '%s\n' "$response" >> "$1"
+printf '%s\n' '{"jsonrpc":"2.0","id":103,"method":"workspace/applyEdits","params":{"edits":[{"path":"src/lib.rs","start_byte":0,"end_byte":0,"replacement":"x","base_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"dry_run":false}}'
+read -r response; printf '%s\n' "$response" >> "$1"
+printf '%s\n' '{"jsonrpc":"2.0","id":104,"method":"agent_memory/storage/transact","params":{"type":"AgentMemoryStorageTransact","request":{"conditions":[],"mutations":[]}}}'
+read -r response; printf '%s\n' "$response" >> "$1"
+printf '%s\n' '{"jsonrpc":"2.0","id":105,"method":"workspace/listFiles","params":{}}'
+read -r response; printf '%s\n' "$response" >> "$1"
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"type":"Initialized","data":{"tools":[],"events":[],"capabilities":[]}}}'
+read -r shutdown
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"type":"Ack"}}'
+"#;
+    let capabilities = vec![
+        "index_put",
+        "request_format",
+        "request_apply_edits",
+        "agent_memory_storage",
+        "list_files",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let (manifest, pinned) = pin_reload_test_sidecar(
+        workspace.path(),
+        "agent_memory",
+        script,
+        vec![responses.display().to_string()],
+        capabilities,
+    );
+
+    let index = Arc::new(InMemoryAstIndex::new());
+    let format_queue = Arc::new(RecordingCandidateFormatQueue::default());
+    let apply_edits = Arc::new(RecordingBatchApplyEditsHost::returning(apply_edits_result(
+        vec![],
+    )));
+    let storage = Arc::new(AgentMemoryStorageSpy::new(AgentMemorySpyBehavior::Success));
+    let namespace =
+        AgentMemoryNamespace::from_trusted_identity(b"canonical-project", b"agent_memory")
+            .expect("derive trusted namespace");
+    let deps = HostDeps {
+        fs: Arc::new(Mutex::new(InMemoryFs::new())),
+        ast_index: index.clone(),
+        format_queue: format_queue.clone(),
+        apply_edits: apply_edits.clone(),
+        push_tx: None,
+        agent_memory_storage: Some(storage.clone()),
+        agent_memory_namespace: Some(namespace),
+    };
+    let pinned_path = pinned.path().to_owned();
+    let supervisor = ExtensionSupervisor::new(manifest.clone(), deps, None::<Duration>, None);
+    let error = match supervisor.prepare_reload_candidate(
+        manifest,
+        pinned,
+        ExtensionProcessGeneration::new(2),
+        Instant::now() + Duration::from_secs(2),
+        &crate::domain::NeverCancelled,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("a pre-activation mutation denial must reject the candidate"),
+    };
+    assert_eq!(
+        error,
+        super::supervisor::CandidatePreparationError::MutationDenied
+    );
+
+    let frames: Vec<serde_json::Value> = fs::read_to_string(&responses)
+        .expect("read captured host-call responses")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("response is valid JSON-RPC"))
+        .collect();
+    assert_eq!(frames.len(), 5);
+    for frame in &frames[..4] {
+        assert_eq!(frame["error"]["code"], -32603);
+        assert_eq!(
+            frame["error"]["message"],
+            "workspace mutation denied before extension activation"
+        );
+    }
+    assert_eq!(frames[4]["result"], json!([]));
+    assert_eq!(index.get("candidate").expect("read candidate index"), None);
+    assert_eq!(format_queue.calls.load(Ordering::SeqCst), 0);
+    assert!(apply_edits.calls().is_empty());
+    assert!(storage.calls().is_empty());
+
+    assert!(
+        !pinned_path.exists(),
+        "mutation-denied candidate cleanup must release its pinned artifact"
+    );
 }

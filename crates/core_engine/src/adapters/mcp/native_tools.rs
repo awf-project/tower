@@ -79,9 +79,11 @@ use serde_json::{Value, json};
 
 use crate::adapters::fs::WorkspacePathExclusion;
 use crate::adapters::fs::dependency_source::{DependencyScanError, FsDependencySource};
+use crate::adapters::mcp::extension_control::{ExtensionReloadParams, call_extension_reload};
 use crate::adapters::mcp::registry::ToolRegistry;
 use crate::adapters::mcp::types::{ToolDesc, ToolError};
 use crate::adapters::watcher::RenameCoordinator;
+use crate::application::extension_reload::ReloadCoordinator;
 use crate::domain::index::{FileQuery, FileSearch, InvertedIndex, RankedFiles};
 use crate::domain::mutation::{FileMutationService, compute_content_version};
 use crate::domain::refactor::{
@@ -107,7 +109,7 @@ use crate::ports::{
 };
 
 /// Canonical ordered native MCP tool surface.
-pub const EXPECTED_NATIVE_TOOL_NAMES: [&str; 12] = [
+pub const EXPECTED_NATIVE_TOOL_NAMES: [&str; 13] = [
     "tower_find_file",
     "tower_list_dir",
     "tower_search_text",
@@ -120,6 +122,7 @@ pub const EXPECTED_NATIVE_TOOL_NAMES: [&str; 12] = [
     "tower_reindex",
     "tower_rename_path",
     "tower_safe_delete_symbol",
+    "tower_extension_reload",
 ];
 
 // ── EngineState ───────────────────────────────────────────────────────────────
@@ -310,6 +313,7 @@ pub struct NativeToolDescriptor {
 pub struct NativeToolRegistry {
     state: Arc<RwLock<EngineState>>,
     rename_coordinator: Arc<RenameCoordinator>,
+    reload_coordinator: Arc<ReloadCoordinator>,
 }
 
 impl NativeToolRegistry {
@@ -364,6 +368,10 @@ impl NativeToolRegistry {
                 tool: tool_safe_delete_symbol_desc(),
                 external_access: ExternalAccess::Mutating,
             },
+            NativeToolDescriptor {
+                tool: tool_extension_reload_desc(),
+                external_access: ExternalAccess::Mutating,
+            },
         ];
         debug_assert_eq!(
             descriptors
@@ -403,9 +411,23 @@ impl NativeToolRegistry {
         state: Arc<RwLock<EngineState>>,
         rename_coordinator: Arc<RenameCoordinator>,
     ) -> Self {
+        Self::with_reload_coordinator(
+            state,
+            rename_coordinator,
+            Arc::new(ReloadCoordinator::unavailable()),
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn with_reload_coordinator(
+        state: Arc<RwLock<EngineState>>,
+        rename_coordinator: Arc<RenameCoordinator>,
+        reload_coordinator: Arc<ReloadCoordinator>,
+    ) -> Self {
         Self {
             state,
             rename_coordinator,
+            reload_coordinator,
         }
     }
 }
@@ -436,6 +458,9 @@ impl ToolRegistry for NativeToolRegistry {
                 call_rename_path(&self.state, &self.rename_coordinator, args, cancellation)
             }
             "tower_safe_delete_symbol" => call_safe_delete_symbol(&self.state, args, cancellation),
+            "tower_extension_reload" => {
+                call_extension_reload(&self.reload_coordinator, args, cancellation)
+            }
             other => Err(ToolError::NotFound(other.to_owned())),
         }
     }
@@ -481,6 +506,17 @@ pub(crate) fn validate_native_call(name: &str, args: &Value) -> Result<(), ToolE
             serde_json::from_value::<wire::SafeDeleteRequest>(args.clone()).map_err(|_| {
                 ToolError::InvalidArgs("invalid tower_safe_delete_symbol arguments".into())
             })?;
+        }
+        "tower_extension_reload" => {
+            let params: ExtensionReloadParams =
+                serde_json::from_value(args.clone()).map_err(|_| {
+                    ToolError::InvalidArgs("invalid extension reload arguments".to_owned())
+                })?;
+            if params.extension.is_empty() {
+                return Err(ToolError::InvalidArgs(
+                    "extension must not be empty".to_owned(),
+                ));
+            }
         }
         "tower_reindex" => {}
         _ => return Err(ToolError::NotFound(name.to_owned())),
@@ -954,6 +990,25 @@ fn tool_safe_delete_symbol_desc() -> ToolDesc {
                 }
             },
             "required": ["path", "symbol_name"]
+        }),
+    }
+}
+
+fn tool_extension_reload_desc() -> ToolDesc {
+    ToolDesc {
+        name: "tower_extension_reload".to_owned(),
+        description: "Reload a running extension.".to_owned(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "extension": {
+                    "type": "string",
+                    "minLength": 1
+                }
+            },
+            "required": ["extension"],
+            "additionalProperties": false,
+            "examples": [{"extension": "ast"}]
         }),
     }
 }

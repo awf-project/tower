@@ -20,3 +20,4 @@ path = "src/sdk_main.rs"
 extension_sdk = { path = "../../crates/extension_sdk" }
 extension_protocol = { path = "../../crates/extension_protocol" }
 serde_json = "1"
+sha2 = "0.11.0"

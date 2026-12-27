@@ -31,6 +31,9 @@ pub mod fixtures;
 
 pub use fixtures::{make_virtual_file, sample_content_hash};
 
+/// Serializes process-global stderr redirection across the library test binary.
+pub static STDERR_CAPTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum DependencySourceFault {
     #[default]
