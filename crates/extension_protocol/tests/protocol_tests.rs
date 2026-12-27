@@ -1,8 +1,9 @@
 use extension_protocol::{
     Activation, AgentMemoryGetRequest, AgentMemoryGetResult, AgentMemoryScanRequest,
     AgentMemoryScanResult, AgentMemoryTransactionOutcome, AgentMemoryTransactionRequest,
-    Capability, Event, ExtensionFault, ExtensionManifest, HostCall, InitParams, InitResult,
-    PROTOCOL_VERSION, ProtocolError, Request, Response, TimeoutDetail, ToolDecl,
+    Capability, Event, EventKind, ExtensionFault, ExtensionManifest, HostCall, InitParams,
+    InitResult, PROTOCOL_VERSION, ProtocolError, ReloadPolicy, Request, Response, TimeoutDetail,
+    ToolDecl,
 };
 use extension_sdk as sdk;
 
@@ -606,6 +607,93 @@ fn existing_host_call_and_manifest_serialization_contracts_stay_unchanged() {
 }
 
 // ── AC2: ExtensionManifest TOML parse ────────────────────────────────────────
+
+#[test]
+fn reload_policy_defaults_to_unsupported_and_accepts_stateless() {
+    assert_eq!(ReloadPolicy::default(), ReloadPolicy::Unsupported);
+
+    let omitted = r#"
+        name = "stateful"
+        version = "0.1.0"
+        command = ["stateful_extension"]
+    "#;
+    let omitted_manifest: ExtensionManifest =
+        toml::from_str(omitted).expect("parse omitted reload");
+    assert_eq!(omitted_manifest.reload, ReloadPolicy::Unsupported);
+    omitted_manifest
+        .validate()
+        .expect("validate omitted reload");
+
+    let stateless = r#"
+        name = "stateless"
+        version = "0.1.0"
+        command = ["stateless_extension"]
+        reload = "stateless"
+    "#;
+    let stateless_manifest: ExtensionManifest =
+        toml::from_str(stateless).expect("parse stateless reload");
+    assert_eq!(stateless_manifest.reload, ReloadPolicy::Stateless);
+    stateless_manifest
+        .validate()
+        .expect("validate stateless reload");
+
+    for (manifest, expected) in [
+        (omitted_manifest, "unsupported"),
+        (stateless_manifest, "stateless"),
+    ] {
+        let serialized = toml::to_string(&manifest).expect("serialize reload policy");
+        let value: toml::Value = toml::from_str(&serialized).expect("parse serialized manifest");
+        assert_eq!(
+            value.get("reload").and_then(toml::Value::as_str),
+            Some(expected)
+        );
+
+        let round_trip: ExtensionManifest =
+            toml::from_str(&serialized).expect("deserialize serialized manifest");
+        assert_eq!(round_trip.reload, manifest.reload);
+        round_trip.validate().expect("validate serialized manifest");
+    }
+}
+
+#[test]
+fn extension_contract_wire_names_round_trip() {
+    let events = [
+        (EventKind::FileIndexed, "event/fileIndexed"),
+        (EventKind::FileChanged, "event/fileChanged"),
+        (EventKind::FileDeleted, "event/fileDeleted"),
+    ];
+    for (kind, wire_name) in events {
+        assert_eq!(kind.as_wire_name(), wire_name);
+        assert_eq!(EventKind::from_wire_name(wire_name), Some(kind));
+    }
+
+    let capabilities = [
+        (Capability::ReadFile, "read_file"),
+        (Capability::ListFiles, "list_files"),
+        (Capability::IndexGet, "index_get"),
+        (Capability::IndexPut, "index_put"),
+        (Capability::RequestFormat, "request_format"),
+        (Capability::RequestApplyEdits, "request_apply_edits"),
+        (Capability::AgentMemoryStorage, "agent_memory_storage"),
+        (Capability::Log, "log"),
+        (Capability::Notify, "notify"),
+    ];
+    for (capability, wire_name) in capabilities {
+        assert_eq!(capability.as_wire_name(), wire_name);
+        assert_eq!(Capability::from_wire_name(wire_name), Some(capability));
+    }
+
+    for unknown in [
+        "event/fileindexed",
+        "event/fileCreated",
+        " event/fileIndexed",
+    ] {
+        assert_eq!(EventKind::from_wire_name(unknown), None);
+    }
+    for unknown in ["read-file", "ReadFile", " read_file", "workspace/readFile"] {
+        assert_eq!(Capability::from_wire_name(unknown), None);
+    }
+}
 
 #[test]
 fn extension_manifest_parses_eager_activation() {

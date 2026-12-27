@@ -533,3 +533,15 @@
 {"ts":1797955099,"op":"assert","clause":"trigger('extension_watch_cancellation_is_terminal','',project)"}
 {"ts":1797955099,"op":"assert","clause":"rule('daemon_status_dispatch_count_confidential',architecture,'Never expose request content when reporting active daemon dispatch counts in readiness or status snapshots.',high,'implement')"}
 {"ts":1797955100,"op":"assert","clause":"trigger('daemon_status_dispatch_count_confidential','',project)"}
+{"ts":1798339748,"op":"assert","clause":"rule('reload_eligibility_fail_closed',pitfall,'Ensure extension reload eligibility uses a stateless declaration and canonical active/candidate compatibility data; reject missing or malformed declarations.',high,'implement')"}
+{"ts":1798339748,"op":"assert","clause":"trigger('reload_eligibility_fail_closed','',project)"}
+{"ts":1798339748,"op":"assert","clause":"rule('reload_candidate_content_addressed_executable',architecture,'Ensure a reload candidate is re-read from its retained manifest source, revalidated, and pinned into a host-owned content-addressed executable before activation.',high,'implement')"}
+{"ts":1798339749,"op":"assert","clause":"trigger('reload_candidate_content_addressed_executable','',project)"}
+{"ts":1798339749,"op":"assert","clause":"rule('reload_per_extension_generation_fencing',architecture,'Require per-extension reload serialization and immutable generation/build identity fencing so stale instances cannot receive or publish live work.',high,'implement')"}
+{"ts":1798339749,"op":"assert","clause":"trigger('reload_per_extension_generation_fencing','',project)"}
+{"ts":1798339749,"op":"assert","clause":"rule('reload_budgets_require_explicit_positive_values',pitfall,'Always validate explicitly configured reload budgets and capacities as positive values; do not silently provide defaults for absent settings.',high,'implement')"}
+{"ts":1798339749,"op":"assert","clause":"trigger('reload_budgets_require_explicit_positive_values','',project)"}
+{"ts":1798339750,"op":"assert","clause":"rule('reload_route_without_registry_lock',architecture,'Never hold the merged extension registry lock while routing the public tower_extension_reload operation through the shared reload coordinator.',high,'implement')"}
+{"ts":1798339750,"op":"assert","clause":"trigger('reload_route_without_registry_lock','',project)"}
+{"ts":1798339750,"op":"assert","clause":"rule('reload_public_process_coverage',test,'Require reload integration coverage over two live MCP connections and real supervised children, including successful handoff, failure isolation, and cleanup.',high,'implement')"}
+{"ts":1798339750,"op":"assert","clause":"trigger('reload_public_process_coverage','',project)"}

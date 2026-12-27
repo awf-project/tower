@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use crate::adapters::daemon::lifecycle::CapabilityDependency;
 use crate::adapters::daemon::publication::{
     CommittedEventBatch, CommittedEventPublisher, PublicationCut, SnapshotEntry,
 };
-use crate::domain::extension_host::ExtensionId;
+use crate::domain::extension_host::{ExtensionId, ExtensionProcessGeneration};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CatchUpError {
@@ -129,6 +130,24 @@ pub struct CatchUpEpoch {
     epoch: u64,
 }
 
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct ReloadCatchUp {
+    pub(crate) extension_id: ExtensionId,
+    pub(crate) candidate_generation: ExtensionProcessGeneration,
+    pub(crate) cut: PublicationCut,
+    pub(crate) capacity: NonZeroUsize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
+pub(crate) enum ReloadCatchUpError {
+    AlreadyArmed,
+    CapacityExceeded,
+    GenerationMismatch,
+    Cancelled,
+}
+
 impl CatchUpEpoch {
     pub fn extension_id(&self) -> &ExtensionId {
         &self.extension_id
@@ -149,12 +168,23 @@ struct EpochState {
     ready: bool,
 }
 
+#[derive(Debug)]
+struct ReloadState {
+    candidate_generation: ExtensionProcessGeneration,
+    snapshot: Vec<SnapshotEntry>,
+    cut: PublicationCut,
+    capacity: NonZeroUsize,
+    buffered_events: usize,
+    batches: VecDeque<CommittedEventBatch>,
+}
+
 #[derive(Debug, Default)]
 struct CoordinatorState {
     closed: bool,
     last_accepted_sequence: u64,
     epochs: HashMap<ExtensionId, EpochState>,
     closed_extensions: HashSet<ExtensionId>,
+    reloads: HashMap<ExtensionId, ReloadState>,
 }
 
 /// Owns replay queues and finite cuts. It never invokes child code while its lock is held.
@@ -222,6 +252,115 @@ impl ExtensionCatchUpCoordinator {
             extension_id,
             epoch,
         })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn begin_reload(
+        &self,
+        extension_id: ExtensionId,
+        candidate_generation: ExtensionProcessGeneration,
+        snapshot: Vec<SnapshotEntry>,
+        cut: PublicationCut,
+        capacity: NonZeroUsize,
+    ) -> Result<ReloadCatchUp, ReloadCatchUpError> {
+        let mut state = self.state.lock().expect("catch-up state poisoned");
+        if state.reloads.contains_key(&extension_id) {
+            return Err(ReloadCatchUpError::AlreadyArmed);
+        }
+        state.reloads.insert(
+            extension_id.clone(),
+            ReloadState {
+                candidate_generation,
+                snapshot,
+                cut,
+                capacity,
+                buffered_events: 0,
+                batches: VecDeque::new(),
+            },
+        );
+        Ok(ReloadCatchUp {
+            extension_id,
+            candidate_generation,
+            cut,
+            capacity,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn accept_reload_batch(
+        &self,
+        reload: &ReloadCatchUp,
+        candidate_generation: ExtensionProcessGeneration,
+        batch: CommittedEventBatch,
+    ) -> Result<(), ReloadCatchUpError> {
+        if candidate_generation != reload.candidate_generation {
+            return Err(ReloadCatchUpError::GenerationMismatch);
+        }
+        let mut state = self.state.lock().expect("catch-up state poisoned");
+        let Some(current) = state.reloads.get_mut(&reload.extension_id) else {
+            return Err(ReloadCatchUpError::Cancelled);
+        };
+        if current.candidate_generation != reload.candidate_generation {
+            return Err(ReloadCatchUpError::GenerationMismatch);
+        }
+        if batch.sequence <= current.cut.sequence {
+            return Ok(());
+        }
+
+        let Some(buffered_events) = current
+            .buffered_events
+            .checked_add(batch.events.len())
+            .filter(|buffered| *buffered <= current.capacity.get())
+        else {
+            state.reloads.remove(&reload.extension_id);
+            return Err(ReloadCatchUpError::CapacityExceeded);
+        };
+        current.buffered_events = buffered_events;
+        current.batches.push_back(batch);
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn take_reload_suffix(
+        &self,
+        reload: &ReloadCatchUp,
+        candidate_generation: ExtensionProcessGeneration,
+    ) -> Result<(Vec<SnapshotEntry>, Vec<CommittedEventBatch>), ReloadCatchUpError> {
+        if candidate_generation != reload.candidate_generation {
+            return Err(ReloadCatchUpError::GenerationMismatch);
+        }
+        let mut state = self.state.lock().expect("catch-up state poisoned");
+        let Some(current) = state.reloads.get(&reload.extension_id) else {
+            return Err(ReloadCatchUpError::Cancelled);
+        };
+        if current.candidate_generation != reload.candidate_generation {
+            return Err(ReloadCatchUpError::GenerationMismatch);
+        }
+        let current = state
+            .reloads
+            .remove(&reload.extension_id)
+            .expect("reload state checked above");
+        Ok((current.snapshot, current.batches.into_iter().collect()))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cancel_reload(
+        &self,
+        reload: &ReloadCatchUp,
+        candidate_generation: ExtensionProcessGeneration,
+    ) -> Result<(), ReloadCatchUpError> {
+        if candidate_generation != reload.candidate_generation {
+            return Err(ReloadCatchUpError::GenerationMismatch);
+        }
+        let mut state = self.state.lock().expect("catch-up state poisoned");
+        let Some(current) = state.reloads.get(&reload.extension_id) else {
+            return Err(ReloadCatchUpError::Cancelled);
+        };
+        if current.candidate_generation != reload.candidate_generation {
+            return Err(ReloadCatchUpError::GenerationMismatch);
+        }
+        state.reloads.remove(&reload.extension_id);
+        Ok(())
     }
 
     pub fn accept_committed_batch(&self, batch: CommittedEventBatch) -> Result<(), CatchUpError> {
@@ -365,5 +504,203 @@ mod failure_tests {
         let failure = CatchUpFailure::delivery(ExtensionId::new("lsp"), &fault);
 
         assert_eq!(failure.wire_fault(), fault);
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+    use crate::adapters::daemon::publication::CommittedFileEvent;
+    use crate::domain::{FileId, RelativePath};
+
+    fn coordinator(policy: ExtensionDependencyPolicy) -> ExtensionCatchUpCoordinator {
+        ExtensionCatchUpCoordinator::new(
+            Arc::new(CommittedEventPublisher::new(1)),
+            Arc::new(policy),
+        )
+    }
+
+    fn snapshot(path: &str, index: u32) -> SnapshotEntry {
+        SnapshotEntry {
+            file_id: FileId::new_for_testing(index, 1),
+            path: RelativePath::new(path),
+        }
+    }
+
+    fn batch(sequence: u64, path: &str) -> CommittedEventBatch {
+        CommittedEventBatch {
+            sequence,
+            events: vec![CommittedFileEvent::Deleted {
+                path: RelativePath::new(path),
+            }],
+        }
+    }
+
+    #[test]
+    fn reload_catch_up_filters_post_cut_events_in_source_order() {
+        let coordinator = coordinator(ExtensionDependencyPolicy::default());
+        let extension_id = ExtensionId::new("reloadable");
+        let generation = ExtensionProcessGeneration::new(2);
+        let expected_snapshot = vec![snapshot("src/lib.rs", 7)];
+        let reload = coordinator
+            .begin_reload(
+                extension_id,
+                generation,
+                expected_snapshot.clone(),
+                PublicationCut { sequence: 10 },
+                NonZeroUsize::new(2).unwrap(),
+            )
+            .unwrap();
+
+        coordinator
+            .accept_reload_batch(&reload, generation, batch(10, "src/before.rs"))
+            .unwrap();
+        coordinator
+            .accept_reload_batch(&reload, generation, batch(11, "src/first.rs"))
+            .unwrap();
+        coordinator
+            .accept_reload_batch(&reload, generation, batch(12, "src/second.rs"))
+            .unwrap();
+
+        let (actual_snapshot, suffix) =
+            coordinator.take_reload_suffix(&reload, generation).unwrap();
+        assert_eq!(actual_snapshot.len(), 1);
+        assert_eq!(actual_snapshot[0].file_id, expected_snapshot[0].file_id);
+        assert_eq!(actual_snapshot[0].path, expected_snapshot[0].path);
+        assert_eq!(
+            suffix
+                .iter()
+                .map(|entry| entry.sequence)
+                .collect::<Vec<_>>(),
+            vec![11, 12]
+        );
+    }
+
+    #[test]
+    fn reload_catch_up_overflow_aborts_and_removes_candidate_buffer() {
+        let extension_id = ExtensionId::new("reloadable");
+        let mut dependencies = HashMap::new();
+        dependencies.insert(extension_id.clone(), CapabilityDependency::Workspace);
+        let coordinator = coordinator(ExtensionDependencyPolicy::new(dependencies, HashMap::new()));
+        let active = coordinator.begin(extension_id.clone(), Vec::new()).unwrap();
+        coordinator
+            .accept_committed_batch(batch(1, "src/active.rs"))
+            .unwrap();
+        let generation = ExtensionProcessGeneration::new(2);
+        let reload = coordinator
+            .begin_reload(
+                extension_id,
+                generation,
+                Vec::new(),
+                PublicationCut { sequence: 5 },
+                NonZeroUsize::new(1).unwrap(),
+            )
+            .unwrap();
+
+        coordinator
+            .accept_reload_batch(&reload, generation, batch(6, "src/first.rs"))
+            .unwrap();
+        assert_eq!(
+            coordinator.accept_reload_batch(&reload, generation, batch(7, "src/overflow.rs")),
+            Err(ReloadCatchUpError::CapacityExceeded)
+        );
+        assert!(matches!(
+            coordinator.take_reload_suffix(&reload, generation),
+            Err(ReloadCatchUpError::Cancelled)
+        ));
+        coordinator
+            .deliver_through(&active, PublicationCut { sequence: 1 })
+            .expect("candidate overflow must not remove active catch-up state");
+    }
+
+    #[test]
+    fn reload_catch_up_cancel_removes_only_candidate_state() {
+        let extension_id = ExtensionId::new("reloadable");
+        let mut dependencies = HashMap::new();
+        dependencies.insert(extension_id.clone(), CapabilityDependency::Workspace);
+        let coordinator = coordinator(ExtensionDependencyPolicy::new(dependencies, HashMap::new()));
+        let active = coordinator.begin(extension_id.clone(), Vec::new()).unwrap();
+        coordinator
+            .accept_committed_batch(batch(1, "src/active.rs"))
+            .unwrap();
+        let generation = ExtensionProcessGeneration::new(2);
+        let reload = coordinator
+            .begin_reload(
+                extension_id,
+                generation,
+                Vec::new(),
+                PublicationCut { sequence: 0 },
+                NonZeroUsize::new(2).unwrap(),
+            )
+            .unwrap();
+        coordinator
+            .accept_reload_batch(&reload, generation, batch(1, "src/candidate.rs"))
+            .unwrap();
+
+        coordinator.cancel_reload(&reload, generation).unwrap();
+        assert_eq!(
+            coordinator.accept_reload_batch(&reload, generation, batch(2, "src/after-cancel.rs")),
+            Err(ReloadCatchUpError::Cancelled)
+        );
+        assert!(matches!(
+            coordinator.take_reload_suffix(&reload, generation),
+            Err(ReloadCatchUpError::Cancelled)
+        ));
+
+        coordinator
+            .deliver_through(&active, PublicationCut { sequence: 1 })
+            .expect("candidate cancellation must not remove active catch-up state");
+    }
+
+    #[test]
+    fn reload_catch_up_rejects_duplicate_arm_and_wrong_generation() {
+        let coordinator = coordinator(ExtensionDependencyPolicy::default());
+        let extension_id = ExtensionId::new("reloadable");
+        let generation = ExtensionProcessGeneration::new(2);
+        let wrong_generation = ExtensionProcessGeneration::new(3);
+        let reload = coordinator
+            .begin_reload(
+                extension_id.clone(),
+                generation,
+                Vec::new(),
+                PublicationCut { sequence: 10 },
+                NonZeroUsize::new(2).unwrap(),
+            )
+            .unwrap();
+
+        assert!(matches!(
+            coordinator.begin_reload(
+                extension_id,
+                wrong_generation,
+                Vec::new(),
+                PublicationCut { sequence: 10 },
+                NonZeroUsize::new(2).unwrap(),
+            ),
+            Err(ReloadCatchUpError::AlreadyArmed)
+        ));
+        assert_eq!(
+            coordinator.accept_reload_batch(&reload, wrong_generation, batch(11, "src/wrong.rs")),
+            Err(ReloadCatchUpError::GenerationMismatch)
+        );
+        assert!(matches!(
+            coordinator.take_reload_suffix(&reload, wrong_generation),
+            Err(ReloadCatchUpError::GenerationMismatch)
+        ));
+        assert_eq!(
+            coordinator.cancel_reload(&reload, wrong_generation),
+            Err(ReloadCatchUpError::GenerationMismatch)
+        );
+
+        coordinator
+            .accept_reload_batch(&reload, generation, batch(11, "src/valid.rs"))
+            .unwrap();
+        let (_, suffix) = coordinator.take_reload_suffix(&reload, generation).unwrap();
+        assert_eq!(
+            suffix
+                .iter()
+                .map(|entry| entry.sequence)
+                .collect::<Vec<_>>(),
+            vec![11]
+        );
     }
 }

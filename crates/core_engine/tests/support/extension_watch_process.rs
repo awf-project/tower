@@ -758,14 +758,14 @@ impl ExtensionWatchActiveDispatchDeferralEvidence {
     pub(crate) fn assert_contract(self) {
         assert_eq!(self.status_while_invocation_is_held.active_dispatches, 1);
         assert_eq!(
-            self.status_while_invocation_is_held.mcp_clients, 0,
-            "active work must remain an independent guard conflict after its client disconnects"
+            self.status_while_invocation_is_held.mcp_clients, 1,
+            "the invoking client must stay connected through the guard check"
         );
         assert_eq!(self.guard.snapshot.active_dispatches, 1);
-        assert_eq!(self.guard.snapshot.mcp_clients, 0);
+        assert_eq!(self.guard.snapshot.mcp_clients, 1);
         assert_eq!(self.deferral.value["reason"], "active_dispatches");
         assert_eq!(self.deferral.value["active_dispatches"], 1);
-        assert_eq!(self.deferral.value["other_clients"], 0);
+        assert_eq!(self.deferral.value["other_clients"], 1);
         assert_eq!(
             self.shutdowns_observed, 0,
             "active work must defer activation before daemon shutdown"
@@ -1790,15 +1790,10 @@ impl ExtensionWatchProcessHarness {
             "gated invocation completed before admission was observed: {early_response:?}; daemon log: {daemon_log}"
         );
         wait_for_path(&gate.join("invoke_tool_entered"), true);
-        let admitted = runtime.block_on(wait_for_status(&workspace, |snapshot| {
-            snapshot.active_dispatches == 1
-        }));
-        assert_eq!(admitted.active_dispatches, 1);
-
-        drop(invocation);
+        // Disconnecting cancels the sidecar request, so keep its session open through deferral.
         let status_while_invocation_is_held = runtime
             .block_on(wait_for_status(&workspace, |snapshot| {
-                snapshot.mcp_clients == 0 && snapshot.active_dispatches == 1
+                snapshot.mcp_clients == 1 && snapshot.active_dispatches == 1
             }));
         let status_one_observed_at_ms = evidence_started.elapsed().as_millis() as u64;
 
@@ -1841,6 +1836,17 @@ impl ExtensionWatchProcessHarness {
 
         let release_observed_at_ms = evidence_started.elapsed().as_millis() as u64;
         release_test_helper_gate(&gate, "invoke_tool_release");
+        let reply = runtime.block_on(async {
+            tokio::time::timeout(BOUNDED_WAIT, read_line_capped(&mut invocation, 1 << 20))
+                .await
+                .expect("released invocation timed out")
+                .expect("read released invocation")
+                .expect("invocation response")
+        });
+        let reply: Value = serde_json::from_str(&reply).expect("decode released invocation");
+        assert_eq!(reply["id"], 80);
+        assert!(reply.get("result").is_some() && reply["result"]["isError"] != true);
+        drop(invocation);
         let status_after_release = runtime.block_on(wait_for_status(&workspace, |snapshot| {
             snapshot.active_dispatches == 0
         }));

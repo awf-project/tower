@@ -1753,6 +1753,29 @@ mod tests {
     }
 
     #[test]
+    fn active_dispatch_alone_defers_activation_without_connected_clients() {
+        let candidate = build(0, 0x22);
+        let mut reducer = ExtensionWatchReducer::new(policy(2)).unwrap();
+        begin_build(&mut reducer, 2);
+        advance_to_checking_guard(&mut reducer, 2, candidate);
+        let effects = apply_ok(
+            &mut reducer,
+            WatchEvent::GuardChecked {
+                snapshot: GuardSnapshot {
+                    active_dispatches: 1,
+                    ..clear_guard(200)
+                },
+                now: MonotonicMillis(200),
+            },
+        );
+        assert!(effects.contains(&WatchEffect::ActivationDeferred {
+            reasons: vec![ActivationDeferralReason::ActiveDispatches { count: 1 }],
+            build_id: candidate,
+        }));
+        assert_eq!(reducer.state().phase, WatchPhase::Deferred);
+    }
+
+    #[test]
     fn activation_requires_dedicated_workspace_no_other_clients_and_no_active_dispatches() {
         let candidate = build(0, 0x22);
         let mut first_check = ExtensionWatchReducer::new(policy(2)).unwrap();

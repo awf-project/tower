@@ -37,13 +37,20 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "startup-test-hooks")]
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use extension_protocol::{
-    Activation, Capability, ExtensionFault, ExtensionManifest, ManifestValidationError,
+    Activation, Capability, ExtensionFault, ExtensionManifest, InitResult, ManifestValidationError,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::host_deps::HostDeps;
 use super::package::{
@@ -53,8 +60,8 @@ use super::package::{
 use super::supervisor::ExtensionSupervisor;
 use crate::adapters::mcp::tool_catalog::public_extension_tool_name;
 use crate::domain::extension_host::{
-    CancellationSignal, ExtensionApplicationError, ExtensionCallError, ExtensionInstance,
-    ExtensionRegistry,
+    CancellationSignal, ExtensionApplicationError, ExtensionBuildId, ExtensionCallError,
+    ExtensionId, ExtensionInstance, ExtensionRegistry,
 };
 use crate::ports::AgentMemoryNamespace;
 
@@ -68,6 +75,537 @@ pub const DEFAULT_EXTENSIONS_SUBDIR: &str = ".tower/extensions";
 pub const XDG_EXTENSIONS_SUBDIR: &str = "tower/extensions";
 
 pub type ExtensionInitConfigMap = BTreeMap<String, Value>;
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtensionSourcePrecedence {
+    Explicit,
+    Local,
+    Global,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct ExtensionSource {
+    pub(crate) extension_id: ExtensionId,
+    pub(crate) extension_dir: PathBuf,
+    pub(crate) manifest_path: PathBuf,
+    pub(crate) precedence: ExtensionSourcePrecedence,
+}
+
+/// Reload-time filesystem boundaries. Keeping these operations explicit lets the
+/// reload implementation report bounded errors while production retains direct
+/// filesystem defaults.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReloadSourceOperation {
+    ReadManifest,
+    ReadExecutable,
+    CreateStaging,
+    CreateTemporary,
+    WriteSnapshot,
+    SyncSnapshot,
+    SyncDirectory,
+    Publish,
+}
+
+#[allow(dead_code)]
+trait ReloadSourceBoundary: Send + Sync {
+    fn before(&self, operation: ReloadSourceOperation, path: &Path) -> io::Result<()>;
+
+    fn milestone(&self, milestone: ReloadMilestone) -> io::Result<()> {
+        record_reload_milestone(milestone)
+    }
+}
+
+#[allow(dead_code)]
+struct RealReloadSourceBoundary;
+
+impl ReloadSourceBoundary for RealReloadSourceBoundary {
+    fn before(&self, _: ReloadSourceOperation, _: &Path) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) struct ExtensionSourceCatalog {
+    sources: Vec<ExtensionSource>,
+    boundary: Arc<dyn ReloadSourceBoundary>,
+}
+
+impl Default for ExtensionSourceCatalog {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            boundary: Arc::new(RealReloadSourceBoundary),
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl ExtensionSourceCatalog {
+    fn new(sources: Vec<ExtensionSource>) -> Self {
+        Self {
+            sources,
+            boundary: Arc::new(RealReloadSourceBoundary),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_boundary(
+        sources: Vec<ExtensionSource>,
+        boundary: Arc<dyn ReloadSourceBoundary>,
+    ) -> Self {
+        Self { sources, boundary }
+    }
+
+    pub(crate) fn winner(&self, extension_id: &ExtensionId) -> Option<&ExtensionSource> {
+        self.sources
+            .iter()
+            .filter(|source| &source.extension_id == extension_id)
+            .min_by_key(|source| match source.precedence {
+                ExtensionSourcePrecedence::Explicit => 0,
+                ExtensionSourcePrecedence::Local => 1,
+                ExtensionSourcePrecedence::Global => 2,
+            })
+    }
+
+    pub(crate) fn discovered_build_id(
+        &self,
+        extension_id: &ExtensionId,
+    ) -> Result<ExtensionBuildId, ReloadSourceError> {
+        let source = self
+            .winner(extension_id)
+            .ok_or(ReloadSourceError::UnknownExtension)?;
+        let manifest = self.read_resolved_manifest(source, false, false)?;
+        let executable = Path::new(&manifest.command[0]);
+        self.boundary
+            .before(ReloadSourceOperation::ReadExecutable, executable)
+            .map_err(|_| ReloadSourceError::ExecutableUnreadable {
+                path_class: "executable",
+            })?;
+        let mut executable =
+            File::open(executable).map_err(|_| ReloadSourceError::ExecutableUnreadable {
+                path_class: "executable",
+            })?;
+        hash_executable(&mut executable, None, &manifest.command[1..])
+    }
+
+    pub(crate) fn reload_source(
+        &self,
+        extension_id: &ExtensionId,
+        staging_dir: &Path,
+    ) -> Result<(ExtensionManifest, PinnedExecutable), ReloadSourceError> {
+        let source = self
+            .winner(extension_id)
+            .ok_or(ReloadSourceError::UnknownExtension)?;
+        // The active generation was admitted as reloadable. Re-read the retained
+        // candidate without pre-filtering its policy so contract comparison can
+        // report a precise ReloadPolicy mismatch instead of misclassifying the
+        // active extension as disabled.
+        let mut manifest = self.read_resolved_manifest(source, false, true)?;
+        self.boundary.milestone(ReloadMilestone::Pin).map_err(|_| {
+            ReloadSourceError::SnapshotIo {
+                operation: "record_milestone",
+            }
+        })?;
+        let pinned = self.pin_executable(
+            Path::new(&manifest.command[0]),
+            &manifest.command[1..],
+            staging_dir,
+        )?;
+        manifest.command[0] = pinned.path().to_string_lossy().into_owned();
+        Ok((manifest, pinned))
+    }
+
+    fn read_resolved_manifest(
+        &self,
+        source: &ExtensionSource,
+        require_reloadable: bool,
+        record_source_read: bool,
+    ) -> Result<ExtensionManifest, ReloadSourceError> {
+        if record_source_read {
+            self.boundary
+                .milestone(ReloadMilestone::SourceRead)
+                .map_err(|_| ReloadSourceError::SnapshotIo {
+                    operation: "record_milestone",
+                })?;
+        }
+        self.boundary
+            .before(ReloadSourceOperation::ReadManifest, &source.manifest_path)
+            .map_err(|_| ReloadSourceError::SourceUnreadable {
+                path_class: "manifest",
+            })?;
+        let contents = std::fs::read_to_string(&source.manifest_path).map_err(|_| {
+            ReloadSourceError::SourceUnreadable {
+                path_class: "manifest",
+            }
+        })?;
+        let manifest: ExtensionManifest = toml::from_str(&contents)
+            .map_err(|_| ReloadSourceError::ManifestInvalid { field: "manifest" })?;
+        manifest
+            .validate()
+            .map_err(|_| ReloadSourceError::ManifestInvalid { field: "tools" })?;
+        if manifest.name != source.extension_id.as_str() {
+            return Err(ReloadSourceError::IdentityChanged);
+        }
+        if require_reloadable && manifest.reload != extension_protocol::ReloadPolicy::Stateless {
+            return Err(ReloadSourceError::Disabled);
+        }
+        let Some(command) = manifest.command.first() else {
+            return Err(ReloadSourceError::CommandResolutionFailed { field: "command" });
+        };
+        if command.trim().is_empty() || command.contains('\0') {
+            return Err(ReloadSourceError::CommandResolutionFailed { field: "command" });
+        }
+        Ok(resolve_command_paths(manifest, &source.extension_dir))
+    }
+
+    fn pin_executable(
+        &self,
+        executable_path: &Path,
+        arguments: &[String],
+        staging_dir: &Path,
+    ) -> Result<PinnedExecutable, ReloadSourceError> {
+        self.boundary
+            .before(ReloadSourceOperation::ReadExecutable, executable_path)
+            .map_err(|_| ReloadSourceError::ExecutableUnreadable {
+                path_class: "executable",
+            })?;
+        let mut executable =
+            File::open(executable_path).map_err(|_| ReloadSourceError::ExecutableUnreadable {
+                path_class: "executable",
+            })?;
+        let permissions = executable
+            .metadata()
+            .map_err(|_| ReloadSourceError::ExecutableUnreadable {
+                path_class: "executable",
+            })?
+            .permissions();
+
+        self.boundary
+            .before(ReloadSourceOperation::CreateStaging, staging_dir)
+            .map_err(|_| ReloadSourceError::SnapshotIo {
+                operation: "create_staging",
+            })?;
+        std::fs::create_dir_all(staging_dir).map_err(|_| ReloadSourceError::SnapshotIo {
+            operation: "create_staging",
+        })?;
+        let owner_dir = create_unique_pin_directory(staging_dir).map_err(|_| {
+            ReloadSourceError::SnapshotIo {
+                operation: "create_staging",
+            }
+        })?;
+        let nonce = PIN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary_path = owner_dir.join(format!(".snapshot-{nonce}.tmp"));
+        let mut cleanup = SnapshotCleanup::new(owner_dir.clone(), temporary_path.clone());
+
+        self.boundary
+            .before(ReloadSourceOperation::CreateTemporary, &temporary_path)
+            .map_err(|_| ReloadSourceError::SnapshotIo {
+                operation: "create_temporary",
+            })?;
+        let mut temporary = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_path)
+            .map_err(|_| ReloadSourceError::SnapshotIo {
+                operation: "create_temporary",
+            })?;
+        self.boundary
+            .before(ReloadSourceOperation::WriteSnapshot, &temporary_path)
+            .map_err(|_| ReloadSourceError::SnapshotIo {
+                operation: "write_snapshot",
+            })?;
+        let build_id = hash_executable(&mut executable, Some(&mut temporary), arguments)?;
+        temporary
+            .set_permissions(permissions)
+            .map_err(|_| ReloadSourceError::SnapshotIo {
+                operation: "set_permissions",
+            })?;
+        self.boundary
+            .before(ReloadSourceOperation::SyncSnapshot, &temporary_path)
+            .map_err(|_| ReloadSourceError::SnapshotIo {
+                operation: "sync_snapshot",
+            })?;
+        temporary
+            .sync_all()
+            .map_err(|_| ReloadSourceError::SnapshotIo {
+                operation: "sync_snapshot",
+            })?;
+        drop(temporary);
+
+        sync_pin_directory(self.boundary.as_ref(), &owner_dir)?;
+        let final_path = owner_dir.join(build_id.as_str());
+        cleanup.final_path = Some(final_path.clone());
+        self.boundary
+            .before(ReloadSourceOperation::Publish, &final_path)
+            .map_err(|_| ReloadSourceError::SnapshotPublish {
+                operation: "publish",
+            })?;
+        std::fs::rename(&temporary_path, &final_path).map_err(|_| {
+            ReloadSourceError::SnapshotPublish {
+                operation: "publish",
+            }
+        })?;
+        sync_pin_directory(self.boundary.as_ref(), &owner_dir)?;
+        cleanup.disarm();
+
+        Ok(PinnedExecutable {
+            path: final_path,
+            build_id,
+            owner_dir,
+        })
+    }
+}
+
+const BUILD_ID_DOMAIN: &[u8] = b"tower.extension-build.v1\0";
+static PIN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn hash_executable(
+    executable: &mut File,
+    snapshot: Option<&mut File>,
+    arguments: &[String],
+) -> Result<ExtensionBuildId, ReloadSourceError> {
+    let executable_len = executable
+        .metadata()
+        .map_err(|_| ReloadSourceError::ExecutableUnreadable {
+            path_class: "executable",
+        })?
+        .len();
+    hash_executable_stream(
+        executable,
+        snapshot.map(|file| file as &mut dyn Write),
+        arguments,
+        executable_len,
+    )
+}
+
+pub(crate) fn resolved_manifest_build_id(
+    manifest: &ExtensionManifest,
+) -> Result<ExtensionBuildId, ReloadSourceError> {
+    let executable = manifest
+        .command
+        .first()
+        .ok_or(ReloadSourceError::CommandResolutionFailed { field: "command" })?;
+    let mut executable =
+        File::open(executable).map_err(|_| ReloadSourceError::ExecutableUnreadable {
+            path_class: "executable",
+        })?;
+    hash_executable(&mut executable, None, &manifest.command[1..])
+}
+
+fn hash_executable_stream(
+    executable: &mut impl Read,
+    mut snapshot: Option<&mut dyn Write>,
+    arguments: &[String],
+    executable_len: u64,
+) -> Result<ExtensionBuildId, ReloadSourceError> {
+    let mut hasher = Sha256::new();
+    hasher.update(BUILD_ID_DOMAIN);
+    hasher.update(executable_len.to_be_bytes());
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut streamed_len = 0_u64;
+    loop {
+        let read =
+            executable
+                .read(&mut buffer)
+                .map_err(|_| ReloadSourceError::ExecutableUnreadable {
+                    path_class: "executable",
+                })?;
+        if read == 0 {
+            break;
+        }
+        streamed_len = streamed_len.checked_add(read as u64).ok_or(
+            ReloadSourceError::ExecutableUnreadable {
+                path_class: "executable",
+            },
+        )?;
+        hasher.update(&buffer[..read]);
+        if let Some(output) = snapshot.as_deref_mut() {
+            output
+                .write_all(&buffer[..read])
+                .map_err(|_| ReloadSourceError::SnapshotIo {
+                    operation: "write_snapshot",
+                })?;
+        }
+    }
+    if streamed_len != executable_len {
+        return Err(ReloadSourceError::ExecutableUnreadable {
+            path_class: "executable",
+        });
+    }
+    hasher.update((arguments.len() as u64).to_be_bytes());
+    for argument in arguments {
+        hasher.update((argument.len() as u64).to_be_bytes());
+        hasher.update(argument.as_bytes());
+    }
+    Ok(ExtensionBuildId::from_digest(hasher.finalize().into()))
+}
+
+fn create_unique_pin_directory(staging_dir: &Path) -> io::Result<PathBuf> {
+    loop {
+        let nonce = PIN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let owner_dir = staging_dir.join(format!("pin-{}-{nonce}", std::process::id()));
+        match std::fs::create_dir(&owner_dir) {
+            Ok(()) => return Ok(owner_dir),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn sync_pin_directory(
+    boundary: &dyn ReloadSourceBoundary,
+    owner_dir: &Path,
+) -> Result<(), ReloadSourceError> {
+    boundary
+        .before(ReloadSourceOperation::SyncDirectory, owner_dir)
+        .map_err(|_| ReloadSourceError::SnapshotIo {
+            operation: "sync_directory",
+        })?;
+    #[cfg(unix)]
+    File::open(owner_dir)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| ReloadSourceError::SnapshotIo {
+            operation: "sync_directory",
+        })?;
+    Ok(())
+}
+
+struct SnapshotCleanup {
+    owner_dir: PathBuf,
+    temporary_path: PathBuf,
+    final_path: Option<PathBuf>,
+    armed: bool,
+}
+
+impl SnapshotCleanup {
+    fn new(owner_dir: PathBuf, temporary_path: PathBuf) -> Self {
+        Self {
+            owner_dir,
+            temporary_path,
+            final_path: None,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SnapshotCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let _ = std::fs::remove_file(&self.temporary_path);
+        if let Some(path) = &self.final_path {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir(&self.owner_dir);
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReloadMilestone {
+    SourceRead,
+    Pin,
+    Spawn,
+}
+
+impl ReloadMilestone {
+    #[cfg(feature = "startup-test-hooks")]
+    fn json_line(self) -> &'static [u8] {
+        match self {
+            Self::SourceRead => b"{\"milestone\":\"source_read\"}\n",
+            Self::Pin => b"{\"milestone\":\"pin\"}\n",
+            Self::Spawn => b"{\"milestone\":\"spawn\"}\n",
+        }
+    }
+}
+
+#[cfg(feature = "startup-test-hooks")]
+static RELOAD_MILESTONE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[allow(dead_code)]
+pub(crate) fn record_reload_milestone(milestone: ReloadMilestone) -> io::Result<()> {
+    #[cfg(feature = "startup-test-hooks")]
+    {
+        let Some(control_dir) = std::env::var_os("TOWER_TEST_HELPER_CONTROL_DIR") else {
+            return Ok(());
+        };
+        append_reload_milestone(Path::new(&control_dir), milestone)
+    }
+    #[cfg(not(feature = "startup-test-hooks"))]
+    {
+        let _ = milestone;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "startup-test-hooks")]
+fn append_reload_milestone(control_dir: &Path, milestone: ReloadMilestone) -> io::Result<()> {
+    let _guard = RELOAD_MILESTONE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| io::Error::other("reload milestone recorder poisoned"))?;
+    let mut log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(control_dir.join("host_reload.jsonl"))?;
+    log.write_all(milestone.json_line())
+}
+
+#[allow(dead_code)]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ReloadSourceError {
+    #[error("unknown extension")]
+    UnknownExtension,
+    #[error("disabled extension")]
+    Disabled,
+    #[error("source unreadable: {path_class}")]
+    SourceUnreadable { path_class: &'static str },
+    #[error("manifest invalid: {field}")]
+    ManifestInvalid { field: &'static str },
+    #[error("extension identity changed")]
+    IdentityChanged,
+    #[error("command resolution failed: {field}")]
+    CommandResolutionFailed { field: &'static str },
+    #[error("executable unreadable: {path_class}")]
+    ExecutableUnreadable { path_class: &'static str },
+    #[error("snapshot I/O failed: {operation}")]
+    SnapshotIo { operation: &'static str },
+    #[error("snapshot publish failed: {operation}")]
+    SnapshotPublish { operation: &'static str },
+}
+
+#[allow(dead_code)]
+pub(crate) struct PinnedExecutable {
+    path: PathBuf,
+    build_id: ExtensionBuildId,
+    owner_dir: PathBuf,
+}
+
+#[allow(dead_code)]
+impl PinnedExecutable {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn build_id(&self) -> &ExtensionBuildId {
+        &self.build_id
+    }
+}
+
+impl Drop for PinnedExecutable {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.owner_dir);
+    }
+}
 
 /// Retains a discovered eager extension's public contract when its initialize
 /// handshake fails. The readiness gate then returns the typed host-boundary
@@ -575,7 +1113,7 @@ pub(crate) fn load_extensions_with_register<T: Into<Option<Duration>>>(
     disabled: &[String],
     init_configs: &ExtensionInitConfigMap,
     register_instance: impl FnMut(Box<dyn ExtensionInstance>, &str, &Path),
-) {
+) -> ExtensionSourceCatalog {
     load_extensions_with_register_cancellable(
         dirs,
         &[],
@@ -585,7 +1123,7 @@ pub(crate) fn load_extensions_with_register<T: Into<Option<Duration>>>(
         init_configs,
         None,
         register_instance,
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)] // Required public composition signature includes linked roots.
@@ -598,7 +1136,7 @@ pub(crate) fn load_extensions_with_register_cancellable<T: Into<Option<Duration>
     init_configs: &ExtensionInitConfigMap,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
     register_instance: impl FnMut(Box<dyn ExtensionInstance>, &str, &Path),
-) {
+) -> ExtensionSourceCatalog {
     load_extensions_with_register_cancellable_inner(
         dirs,
         linked_roots,
@@ -608,7 +1146,7 @@ pub(crate) fn load_extensions_with_register_cancellable<T: Into<Option<Duration>
         init_configs,
         cancelled,
         register_instance,
-    );
+    )
 }
 
 #[allow(dead_code, clippy::too_many_arguments)] // Required public composition signature includes linked roots.
@@ -621,7 +1159,7 @@ pub(crate) fn load_extensions_with_register_cancellable_with_timeouts(
     init_configs: &ExtensionInitConfigMap,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
     register_instance: impl FnMut(Box<dyn ExtensionInstance>, &str, &Path),
-) {
+) -> ExtensionSourceCatalog {
     load_extensions_with_register_cancellable_inner(
         dirs,
         linked_roots,
@@ -631,7 +1169,7 @@ pub(crate) fn load_extensions_with_register_cancellable_with_timeouts(
         init_configs,
         cancelled,
         register_instance,
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -644,31 +1182,29 @@ fn load_extensions_with_register_cancellable_inner(
     init_configs: &ExtensionInitConfigMap,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
     register_instance: impl FnMut(Box<dyn ExtensionInstance>, &str, &Path),
-) {
+) -> ExtensionSourceCatalog {
     let Some(installed) = scan_installed_extensions(dirs, cancelled) else {
-        return;
+        return ExtensionSourceCatalog::default();
     };
-    let (mut admitted, mut reserved_identities, mut reserved_tools) =
-        admit_installed_extensions(installed, disabled, init_configs);
+    let mut admission = admit_installed_extensions(installed, dirs.len(), disabled, init_configs);
     if !admit_linked_extensions(
         linked_roots,
         disabled,
         init_configs,
         cancelled,
-        &mut admitted,
-        &mut reserved_identities,
-        &mut reserved_tools,
+        &mut admission,
     ) {
-        return;
+        return ExtensionSourceCatalog::new(admission.sources);
     }
     activate_extensions(
-        admitted,
+        admission.admitted,
         &deps,
         &request_timeouts,
         init_configs,
         cancelled,
         register_instance,
     );
+    ExtensionSourceCatalog::new(admission.sources)
 }
 
 fn scan_installed_extensions(
@@ -693,15 +1229,19 @@ fn scan_installed_extensions(
     Some(entries)
 }
 
+struct ExtensionAdmission {
+    admitted: Vec<(PathBuf, ExtensionManifest)>,
+    reserved_identities: HashSet<String>,
+    reserved_tools: HashSet<String>,
+    sources: Vec<ExtensionSource>,
+}
+
 fn admit_installed_extensions(
     entries: Vec<(usize, PathBuf, ExtensionManifest)>,
+    scope_count: usize,
     disabled: &[String],
     init_configs: &ExtensionInitConfigMap,
-) -> (
-    Vec<(PathBuf, ExtensionManifest)>,
-    HashSet<String>,
-    HashSet<String>,
-) {
+) -> ExtensionAdmission {
     let shadow_input = entries
         .iter()
         .map(|(scope, _, manifest)| (*scope, manifest.name.clone()))
@@ -710,6 +1250,7 @@ fn admit_installed_extensions(
     let mut admitted = Vec::new();
     let mut reserved_identities = HashSet::new();
     let mut reserved_tools = HashSet::new();
+    let mut sources = Vec::new();
 
     for ((scope, ext_dir, manifest), decision) in entries.into_iter().zip(decisions) {
         match decision {
@@ -720,6 +1261,18 @@ fn admit_installed_extensions(
                     &mut reserved_tools,
                 );
                 if !extension_is_filtered(&manifest, disabled, init_configs) {
+                    sources.push(ExtensionSource {
+                        extension_id: ExtensionId::new(&manifest.name),
+                        manifest_path: ext_dir.join("extension.toml"),
+                        extension_dir: ext_dir.clone(),
+                        precedence: if scope_count <= 1 {
+                            ExtensionSourcePrecedence::Explicit
+                        } else if scope + 1 == scope_count {
+                            ExtensionSourcePrecedence::Local
+                        } else {
+                            ExtensionSourcePrecedence::Global
+                        },
+                    });
                     admitted.push((ext_dir, manifest));
                 }
             }
@@ -734,7 +1287,12 @@ fn admit_installed_extensions(
             ),
         }
     }
-    (admitted, reserved_identities, reserved_tools)
+    ExtensionAdmission {
+        admitted,
+        reserved_identities,
+        reserved_tools,
+        sources,
+    }
 }
 
 fn admit_linked_extensions(
@@ -742,9 +1300,7 @@ fn admit_linked_extensions(
     disabled: &[String],
     init_configs: &ExtensionInitConfigMap,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
-    admitted: &mut Vec<(PathBuf, ExtensionManifest)>,
-    reserved_identities: &mut HashSet<String>,
-    reserved_tools: &mut HashSet<String>,
+    admission: &mut ExtensionAdmission,
 ) -> bool {
     for (index, root) in linked_roots.iter().enumerate() {
         if is_cancelled(cancelled) {
@@ -762,7 +1318,7 @@ fn admit_linked_extensions(
         }
 
         let mut manifest = package.manifest;
-        if reserved_identities.contains(&manifest.name) {
+        if admission.reserved_identities.contains(&manifest.name) {
             warn_linked_entry(index, LinkedWarningCode::IdentityConflict);
             continue;
         }
@@ -773,17 +1329,23 @@ fn admit_linked_extensions(
             .collect::<Vec<_>>();
         if exposed_tools
             .iter()
-            .any(|tool| reserved_tools.contains(tool))
+            .any(|tool| admission.reserved_tools.contains(tool))
         {
             warn_linked_entry(index, LinkedWarningCode::ToolConflict);
             continue;
         }
 
-        reserved_identities.insert(manifest.name.clone());
-        reserved_tools.extend(exposed_tools);
+        admission.reserved_identities.insert(manifest.name.clone());
+        admission.reserved_tools.extend(exposed_tools);
         if !extension_is_filtered(&manifest, disabled, init_configs) {
+            admission.sources.push(ExtensionSource {
+                extension_id: ExtensionId::new(&manifest.name),
+                extension_dir: package.canonical_root.clone(),
+                manifest_path: package.canonical_root.join("extension.toml"),
+                precedence: ExtensionSourcePrecedence::Explicit,
+            });
             manifest.command[0] = package.executable.canonical_path.to_string_lossy().into();
-            admitted.push((package.canonical_root, manifest));
+            admission.admitted.push((package.canonical_root, manifest));
         }
     }
     true
@@ -805,6 +1367,7 @@ fn activate_extensions(
         let init_config = init_configs.get(&name).cloned();
         let instance_timeout = request_timeouts.for_extension(&name);
         let manifest = resolve_command_paths(manifest, &ext_dir);
+        let discovered_build_id = resolved_manifest_build_id(&manifest).ok();
         let instance_deps = match prepare_manifest_deps(deps, &manifest) {
             Ok(instance_deps) => instance_deps,
             Err(denial) => {
@@ -821,7 +1384,7 @@ fn activate_extensions(
                 continue;
             }
         };
-        let mut instance: Box<dyn ExtensionInstance> = match manifest.activation {
+        let instance: Box<dyn ExtensionInstance> = match manifest.activation {
             Activation::Eager => match super::sidecar::SidecarHostAdapter::spawn(
                 manifest.clone(),
                 instance_deps,
@@ -845,11 +1408,54 @@ fn activate_extensions(
             )),
         };
 
+        let mut instance: Box<dyn ExtensionInstance> = Box::new(DiscoveredExtension {
+            instance,
+            build_id: discovered_build_id,
+        });
         if is_cancelled(cancelled) {
             instance.shutdown();
             return;
         }
         register_instance(instance, &name, &ext_dir);
+    }
+}
+
+struct DiscoveredExtension {
+    instance: Box<dyn ExtensionInstance>,
+    build_id: Option<ExtensionBuildId>,
+}
+
+impl ExtensionInstance for DiscoveredExtension {
+    fn manifest(&self) -> &ExtensionManifest {
+        self.instance.manifest()
+    }
+
+    fn initialized_contract_source(&self) -> Option<(ExtensionManifest, InitResult)> {
+        self.instance.initialized_contract_source()
+    }
+
+    fn discovered_build_id(&self) -> Option<&ExtensionBuildId> {
+        self.build_id.as_ref()
+    }
+
+    fn call_tool(
+        &mut self,
+        name: &str,
+        params: serde_json::Value,
+        cancellation: &dyn crate::domain::CancellationSignal,
+    ) -> Result<serde_json::Value, crate::domain::extension_host::ExtensionCallError> {
+        self.instance.call_tool(name, params, cancellation)
+    }
+
+    fn deliver_event(
+        &mut self,
+        event: extension_protocol::Event,
+    ) -> Result<(), extension_protocol::ExtensionFault> {
+        self.instance.deliver_event(event)
+    }
+
+    fn shutdown(&mut self) {
+        self.instance.shutdown();
     }
 }
 
@@ -976,7 +1582,6 @@ fn classify_linked_package_error(root: &Path, error: ExternalPackageError) -> Li
     }
 
     match error {
-        ExternalPackageError::PackageRoot => LinkedWarningCode::InvalidPackage,
         ExternalPackageError::ManifestRead => match root.join("extension.toml").canonicalize() {
             Ok(manifest) if !manifest.starts_with(root) => LinkedWarningCode::UnsafePath,
             _ => LinkedWarningCode::InvalidPackage,
@@ -1145,21 +1750,36 @@ fn prepare_manifest_deps(
     Ok(instance)
 }
 
+pub(crate) fn prepare_reload_manifest_deps(
+    deps: &HostDeps,
+    manifest: &ExtensionManifest,
+) -> Result<HostDeps, ()> {
+    prepare_manifest_deps(deps, manifest).map_err(|_| ())
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use extension_protocol::manifest::{CapabilitiesSection, EventsSection};
-    use extension_protocol::{Activation, ExtensionManifest, ManifestValidationError};
+    use extension_protocol::{
+        Activation, ExtensionManifest, ManifestValidationError, ReloadPolicy, ToolDecl,
+    };
     use tempfile::TempDir;
 
     use super::{
-        ExtensionInitConfigMap, ManifestLoadError, Shadow, decide_shadowing,
+        ExtensionInitConfigMap, ExtensionSource, ExtensionSourceCatalog, ExtensionSourcePrecedence,
+        ManifestLoadError, ReloadMilestone, ReloadSourceBoundary, ReloadSourceError,
+        ReloadSourceOperation, Shadow, decide_shadowing, hash_executable_stream,
         read_manifests_from_dir, resolve_extension_dirs,
     };
+    use crate::domain::extension_host::ExtensionId;
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -1190,6 +1810,938 @@ activation = "{activation}"
 subscribe = ["event/fileChanged"]
 "#
         )
+    }
+
+    fn reload_manifest(
+        name: &str,
+        command: Vec<String>,
+        reload: ReloadPolicy,
+    ) -> ExtensionManifest {
+        ExtensionManifest {
+            name: name.to_owned(),
+            version: "0.1.0".to_owned(),
+            command,
+            activation: Activation::Lazy,
+            reload,
+            tools: Vec::new(),
+            events: EventsSection::default(),
+            capabilities: CapabilitiesSection::default(),
+        }
+    }
+
+    fn write_reload_source(
+        root: &Path,
+        directory: &str,
+        extension_id: &str,
+        executable: &[u8],
+        arguments: &[&str],
+        precedence: ExtensionSourcePrecedence,
+    ) -> ExtensionSource {
+        let extension_dir = root.join(directory);
+        std::fs::create_dir_all(&extension_dir).unwrap();
+        let executable_path = extension_dir.join("sidecar");
+        std::fs::write(&executable_path, executable).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&executable_path, std::fs::Permissions::from_mode(0o751)).unwrap();
+        let mut command = vec!["./sidecar".to_owned()];
+        command.extend(arguments.iter().map(|argument| (*argument).to_owned()));
+        let manifest = reload_manifest(extension_id, command, ReloadPolicy::Stateless);
+        let manifest_path = extension_dir.join("extension.toml");
+        std::fs::write(&manifest_path, toml::to_string(&manifest).unwrap()).unwrap();
+        ExtensionSource {
+            extension_id: ExtensionId::new(extension_id),
+            extension_dir,
+            manifest_path,
+            precedence,
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingReloadBoundary {
+        fail_on: Option<ReloadSourceOperation>,
+        operations: Mutex<Vec<(ReloadSourceOperation, PathBuf)>>,
+        milestones: Mutex<Vec<ReloadMilestone>>,
+    }
+
+    impl RecordingReloadBoundary {
+        fn failing(operation: ReloadSourceOperation) -> Self {
+            Self {
+                fail_on: Some(operation),
+                operations: Mutex::new(Vec::new()),
+                milestones: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn paths_for(&self, operation: ReloadSourceOperation) -> Vec<PathBuf> {
+            self.operations
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(observed, _)| *observed == operation)
+                .map(|(_, path)| path.clone())
+                .collect()
+        }
+
+        fn operation_index(&self, operation: ReloadSourceOperation) -> usize {
+            self.operations
+                .lock()
+                .unwrap()
+                .iter()
+                .position(|(observed, _)| *observed == operation)
+                .expect("reload boundary operation must be recorded")
+        }
+
+        fn milestones(&self) -> Vec<ReloadMilestone> {
+            self.milestones.lock().unwrap().clone()
+        }
+    }
+
+    impl ReloadSourceBoundary for RecordingReloadBoundary {
+        fn before(&self, operation: ReloadSourceOperation, path: &Path) -> std::io::Result<()> {
+            self.operations
+                .lock()
+                .unwrap()
+                .push((operation, path.to_path_buf()));
+            if self.fail_on == Some(operation) {
+                return Err(std::io::Error::other("PRIVATE_BOUNDARY_OS_ERROR"));
+            }
+            Ok(())
+        }
+
+        fn milestone(&self, milestone: ReloadMilestone) -> std::io::Result<()> {
+            self.milestones.lock().unwrap().push(milestone);
+            Ok(())
+        }
+    }
+
+    fn source_catalog(sources: Vec<ExtensionSource>) -> ExtensionSourceCatalog {
+        ExtensionSourceCatalog::with_test_boundary(
+            sources,
+            Arc::new(RecordingReloadBoundary::default()),
+        )
+    }
+
+    fn source_catalog_with_boundary(
+        sources: Vec<ExtensionSource>,
+        boundary: Arc<RecordingReloadBoundary>,
+    ) -> ExtensionSourceCatalog {
+        ExtensionSourceCatalog::with_test_boundary(sources, boundary)
+    }
+
+    fn assert_reload_error_is_private(error: &ReloadSourceError, forbidden: &[&str]) {
+        let display = error.to_string();
+        let debug = format!("{error:?}");
+        for value in forbidden {
+            assert!(
+                !display.contains(value),
+                "Display leaked {value:?}: {display}"
+            );
+            assert!(!debug.contains(value), "Debug leaked {value:?}: {debug}");
+        }
+    }
+
+    fn expect_reload_error(
+        result: Result<(ExtensionManifest, super::PinnedExecutable), ReloadSourceError>,
+    ) -> ReloadSourceError {
+        result.err().expect("reload must return a typed error")
+    }
+
+    fn assert_staging_is_empty(staging: &Path) {
+        assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0);
+    }
+
+    fn failure_catalog(
+        retained: ExtensionSource,
+        boundary: Arc<RecordingReloadBoundary>,
+    ) -> ExtensionSourceCatalog {
+        let lower_precedence_sentinel = ExtensionSource {
+            extension_id: retained.extension_id.clone(),
+            extension_dir: retained.extension_dir.join("PRIVATE_LOWER_PRECEDENCE_DIR"),
+            manifest_path: retained
+                .extension_dir
+                .join("PRIVATE_LOWER_PRECEDENCE_MANIFEST"),
+            precedence: ExtensionSourcePrecedence::Global,
+        };
+        source_catalog_with_boundary(vec![lower_precedence_sentinel, retained], boundary)
+    }
+
+    fn assert_only_retained_manifest_was_read(
+        boundary: &RecordingReloadBoundary,
+        retained_manifest: &Path,
+    ) {
+        assert_eq!(
+            boundary.paths_for(ReloadSourceOperation::ReadManifest),
+            vec![retained_manifest.to_path_buf()],
+            "a reload failure must not fall through to a lower-precedence source"
+        );
+    }
+
+    #[test]
+    fn reload_source_rereads_only_the_retained_winner_with_existing_precedence() {
+        let workspace = TempDir::new().unwrap();
+        let staging = workspace.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let global = write_reload_source(
+            workspace.path(),
+            "global",
+            "reloadable",
+            b"global executable",
+            &["--global"],
+            ExtensionSourcePrecedence::Global,
+        );
+        let local = write_reload_source(
+            workspace.path(),
+            "local",
+            "reloadable",
+            b"local executable",
+            &["--local"],
+            ExtensionSourcePrecedence::Local,
+        );
+        let explicit = write_reload_source(
+            workspace.path(),
+            "explicit-first",
+            "reloadable",
+            b"explicit executable",
+            &["--winner"],
+            ExtensionSourcePrecedence::Explicit,
+        );
+        let duplicate = write_reload_source(
+            workspace.path(),
+            "explicit-second",
+            "reloadable",
+            b"duplicate executable",
+            &["--duplicate"],
+            ExtensionSourcePrecedence::Explicit,
+        );
+        let extension_id = ExtensionId::new("reloadable");
+        let read_manifest = |source: &ExtensionSource| {
+            toml::from_str::<ExtensionManifest>(
+                &std::fs::read_to_string(&source.manifest_path).unwrap(),
+            )
+            .unwrap()
+        };
+
+        let retained_default_sources = super::admit_installed_extensions(
+            vec![
+                (0, global.extension_dir.clone(), read_manifest(&global)),
+                (1, local.extension_dir.clone(), read_manifest(&local)),
+            ],
+            2,
+            &[],
+            &ExtensionInitConfigMap::default(),
+        )
+        .sources;
+        let retained_default_catalog = ExtensionSourceCatalog::new(retained_default_sources);
+        assert_eq!(
+            retained_default_catalog
+                .winner(&extension_id)
+                .unwrap()
+                .manifest_path,
+            local.manifest_path,
+            "production admission must retain the local winner over the global source"
+        );
+
+        let retained_explicit_sources = super::admit_installed_extensions(
+            vec![
+                (0, explicit.extension_dir.clone(), read_manifest(&explicit)),
+                (
+                    0,
+                    duplicate.extension_dir.clone(),
+                    read_manifest(&duplicate),
+                ),
+            ],
+            1,
+            &[],
+            &ExtensionInitConfigMap::default(),
+        )
+        .sources;
+        let retained_explicit_catalog = ExtensionSourceCatalog::new(retained_explicit_sources);
+        assert_eq!(
+            retained_explicit_catalog
+                .winner(&extension_id)
+                .unwrap()
+                .manifest_path,
+            explicit.manifest_path,
+            "production admission must retain the first winner within one explicit scope"
+        );
+
+        assert_eq!(
+            source_catalog(vec![global.clone()])
+                .winner(&extension_id)
+                .unwrap()
+                .extension_dir,
+            global.extension_dir
+        );
+        assert_eq!(
+            source_catalog(vec![global.clone(), local.clone()])
+                .winner(&extension_id)
+                .unwrap()
+                .extension_dir,
+            local.extension_dir
+        );
+        let boundary = Arc::new(RecordingReloadBoundary::default());
+        let catalog = source_catalog_with_boundary(
+            vec![
+                global.clone(),
+                local.clone(),
+                explicit.clone(),
+                duplicate.clone(),
+            ],
+            Arc::clone(&boundary),
+        );
+        assert_eq!(
+            catalog.winner(&extension_id).unwrap().extension_dir,
+            explicit.extension_dir
+        );
+
+        for losing in [&global, &local, &duplicate] {
+            std::fs::write(
+                &losing.manifest_path,
+                "name = \"wrong_identity\"\nversion = \"secret-manifest\"\ncommand = []\nreload = \"stateless\"\n",
+            )
+            .unwrap();
+            std::fs::write(losing.extension_dir.join("sidecar"), b"mutated loser").unwrap();
+        }
+
+        let (manifest, pinned) = catalog.reload_source(&extension_id, &staging).unwrap();
+        assert_eq!(
+            std::fs::read(pinned.path()).unwrap(),
+            b"explicit executable"
+        );
+        assert_eq!(manifest.command[0], pinned.path().to_string_lossy());
+        assert_eq!(&manifest.command[1..], ["--winner"]);
+        assert_eq!(
+            boundary.paths_for(ReloadSourceOperation::ReadManifest),
+            vec![explicit.manifest_path.clone()],
+            "reload must open only the retained winning manifest, never read and discard a loser"
+        );
+
+        #[cfg(unix)]
+        {
+            let linked_root = workspace.path().join("linked-reloadable");
+            write_linked_package(
+                &linked_root,
+                "linked_reloadable",
+                "linked_tool",
+                "lazy",
+                "#!/bin/sh\nexit 0\n",
+            );
+            let linked_manifest_path = linked_root.join("extension.toml");
+            let linked_manifest = std::fs::read_to_string(&linked_manifest_path)
+                .unwrap()
+                .replace("\n\n[[tools]]", "\nreload = \"stateless\"\n\n[[tools]]");
+            std::fs::write(&linked_manifest_path, linked_manifest).unwrap();
+
+            let mut activated = Vec::new();
+            let linked_catalog = super::load_extensions_with_register_cancellable(
+                &[],
+                std::slice::from_ref(&linked_root),
+                make_host_deps(),
+                Duration::from_secs(2),
+                &[],
+                &ExtensionInitConfigMap::default(),
+                None,
+                |_, name, root| activated.push((name.to_owned(), root.to_path_buf())),
+            );
+            let canonical_root = linked_root.canonicalize().unwrap();
+            assert_eq!(
+                activated,
+                vec![("linked_reloadable".to_owned(), canonical_root.clone())]
+            );
+            let linked_source = linked_catalog
+                .winner(&ExtensionId::new("linked_reloadable"))
+                .expect("an admitted linked extension must retain its reload source");
+            assert_eq!(linked_source.extension_dir, canonical_root);
+            assert_eq!(
+                linked_source.manifest_path,
+                canonical_root.join("extension.toml")
+            );
+            assert_eq!(
+                linked_source.precedence,
+                ExtensionSourcePrecedence::Explicit
+            );
+        }
+    }
+
+    #[test]
+    fn executable_hash_rejects_a_stream_that_outgrows_its_snapshot_length() {
+        let mut executable = std::io::Cursor::new(b"changed executable bytes".to_vec());
+
+        let error = hash_executable_stream(&mut executable, None, &[], 4).unwrap_err();
+
+        assert!(matches!(
+            error,
+            ReloadSourceError::ExecutableUnreadable {
+                path_class: "executable"
+            }
+        ));
+    }
+
+    #[test]
+    fn pinned_executable_preserves_one_immutable_build() {
+        let workspace = TempDir::new().unwrap();
+        let staging = workspace.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let source = write_reload_source(
+            workspace.path(),
+            "selected",
+            "reloadable",
+            b"selected executable bytes",
+            &["--profile", "alpha"],
+            ExtensionSourcePrecedence::Local,
+        );
+        let source_executable = source.extension_dir.join("sidecar");
+        let boundary = Arc::new(RecordingReloadBoundary::default());
+        let catalog = source_catalog_with_boundary(vec![source.clone()], Arc::clone(&boundary));
+        let extension_id = ExtensionId::new("reloadable");
+        let discovered = catalog.discovered_build_id(&extension_id).unwrap();
+        assert!(
+            boundary.milestones().is_empty(),
+            "initial generation discovery must emit neither reload milestone"
+        );
+        assert_staging_is_empty(&staging);
+        for operation in [
+            ReloadSourceOperation::CreateStaging,
+            ReloadSourceOperation::CreateTemporary,
+            ReloadSourceOperation::WriteSnapshot,
+            ReloadSourceOperation::SyncSnapshot,
+            ReloadSourceOperation::SyncDirectory,
+            ReloadSourceOperation::Publish,
+        ] {
+            assert!(
+                boundary.paths_for(operation).is_empty(),
+                "initial discovery must not publish a pinned artifact ({operation:?})"
+            );
+        }
+
+        let (first_manifest, first) = catalog.reload_source(&extension_id, &staging).unwrap();
+        let (_, second) = catalog.reload_source(&extension_id, &staging).unwrap();
+        assert_eq!(
+            boundary.milestones(),
+            vec![
+                ReloadMilestone::SourceRead,
+                ReloadMilestone::Pin,
+                ReloadMilestone::SourceRead,
+                ReloadMilestone::Pin,
+            ]
+        );
+        assert_eq!(first.build_id(), &discovered);
+        assert_eq!(second.build_id(), &discovered);
+        assert_ne!(first.path(), second.path());
+        assert_eq!(
+            first.path().file_name().unwrap().to_string_lossy(),
+            first.build_id().as_str()
+        );
+        assert_eq!(first_manifest.command[0], first.path().to_string_lossy());
+        assert_eq!(&first_manifest.command[1..], ["--profile", "alpha"]);
+        assert!(
+            boundary.operation_index(ReloadSourceOperation::SyncSnapshot)
+                < boundary.operation_index(ReloadSourceOperation::Publish)
+        );
+        assert!(
+            boundary.operation_index(ReloadSourceOperation::SyncDirectory)
+                < boundary.operation_index(ReloadSourceOperation::Publish)
+        );
+
+        std::fs::write(&source_executable, b"replacement executable bytes").unwrap();
+        assert_eq!(
+            std::fs::read(first.path()).unwrap(),
+            b"selected executable bytes"
+        );
+        assert_eq!(
+            std::fs::read(second.path()).unwrap(),
+            b"selected executable bytes"
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                std::fs::metadata(first.path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o751
+            );
+            assert_eq!(
+                std::fs::metadata(second.path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o751
+            );
+        }
+
+        let different_arguments = write_reload_source(
+            workspace.path(),
+            "different-arguments",
+            "other_reloadable",
+            b"selected executable bytes",
+            &["--profile", "beta"],
+            ExtensionSourcePrecedence::Local,
+        );
+        let different_id = source_catalog(vec![different_arguments])
+            .discovered_build_id(&ExtensionId::new("other_reloadable"))
+            .unwrap();
+        assert_ne!(different_id, discovered);
+
+        let different_bytes = write_reload_source(
+            workspace.path(),
+            "different-bytes",
+            "same_arguments_different_bytes",
+            b"different executable bytes",
+            &["--profile", "alpha"],
+            ExtensionSourcePrecedence::Local,
+        );
+        let different_bytes_id = source_catalog(vec![different_bytes])
+            .discovered_build_id(&ExtensionId::new("same_arguments_different_bytes"))
+            .unwrap();
+        assert_ne!(different_bytes_id, discovered);
+
+        let first_path = first.path().to_path_buf();
+        let first_owner = first_path.parent().unwrap().to_path_buf();
+        let second_path = second.path().to_path_buf();
+        let second_owner = second_path.parent().unwrap().to_path_buf();
+        drop(first);
+        assert!(!first_path.exists());
+        assert!(!first_owner.exists());
+        assert!(second_path.exists());
+        assert!(second_owner.exists());
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::metadata(&second_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o751,
+            "the surviving guard remains executable after its peer releases its owned artifact"
+        );
+        drop(second);
+        assert!(!second_path.exists());
+        assert!(!second_owner.exists());
+    }
+
+    #[test]
+    fn reload_source_reports_exact_typed_failures() {
+        let workspace = TempDir::new().unwrap();
+        let staging = workspace.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let extension_id = ExtensionId::new("reloadable");
+
+        let boundary = Arc::new(RecordingReloadBoundary::default());
+        let error = expect_reload_error(
+            source_catalog_with_boundary(Vec::new(), Arc::clone(&boundary))
+                .reload_source(&extension_id, &staging),
+        );
+        assert!(matches!(error, ReloadSourceError::UnknownExtension));
+        assert!(
+            boundary
+                .paths_for(ReloadSourceOperation::ReadManifest)
+                .is_empty()
+        );
+        assert_staging_is_empty(&staging);
+
+        let disabled = write_reload_source(
+            workspace.path(),
+            "disabled",
+            "reloadable",
+            b"disabled executable",
+            &["--secret-disabled-argument"],
+            ExtensionSourcePrecedence::Explicit,
+        );
+        let mut disabled_manifest = reload_manifest(
+            "reloadable",
+            vec![
+                "./sidecar".to_owned(),
+                "--secret-disabled-argument".to_owned(),
+            ],
+            ReloadPolicy::Unsupported,
+        );
+        disabled_manifest.version = "secret-disabled-manifest".to_owned();
+        std::fs::write(
+            &disabled.manifest_path,
+            toml::to_string(&disabled_manifest).unwrap(),
+        )
+        .unwrap();
+        let retained_manifest = disabled.manifest_path.clone();
+        let boundary = Arc::new(RecordingReloadBoundary::default());
+        let (candidate, pinned) = failure_catalog(disabled, Arc::clone(&boundary))
+            .reload_source(&extension_id, &staging)
+            .expect("candidate policy is compared against the active contract after pinning");
+        assert_eq!(candidate.reload, ReloadPolicy::Unsupported);
+        assert_only_retained_manifest_was_read(&boundary, &retained_manifest);
+        drop(pinned);
+        assert_staging_is_empty(&staging);
+
+        let unreadable = ExtensionSource {
+            extension_id: extension_id.clone(),
+            extension_dir: workspace.path().join("unreadable-source-dir"),
+            manifest_path: workspace.path().join("secret-unreadable-manifest-path"),
+            precedence: ExtensionSourcePrecedence::Explicit,
+        };
+        let retained_manifest = unreadable.manifest_path.clone();
+        let boundary = Arc::new(RecordingReloadBoundary::default());
+        let error = expect_reload_error(
+            failure_catalog(unreadable, Arc::clone(&boundary))
+                .reload_source(&extension_id, &staging),
+        );
+        assert!(matches!(
+            error,
+            ReloadSourceError::SourceUnreadable {
+                path_class: "manifest"
+            }
+        ));
+        assert_only_retained_manifest_was_read(&boundary, &retained_manifest);
+        assert_reload_error_is_private(&error, &["secret-unreadable-manifest-path"]);
+        assert_staging_is_empty(&staging);
+
+        let invalid = write_reload_source(
+            workspace.path(),
+            "invalid",
+            "reloadable",
+            b"invalid executable",
+            &[],
+            ExtensionSourcePrecedence::Explicit,
+        );
+        let mut invalid_manifest = reload_manifest(
+            "reloadable",
+            vec!["./sidecar".to_owned()],
+            ReloadPolicy::Stateless,
+        );
+        invalid_manifest.version = "secret-invalid-manifest".to_owned();
+        invalid_manifest.tools.push(ToolDecl {
+            name: String::new(),
+            description: "secret tool description".to_owned(),
+            schema_json: "{}".to_owned(),
+        });
+        std::fs::write(
+            &invalid.manifest_path,
+            toml::to_string(&invalid_manifest).unwrap(),
+        )
+        .unwrap();
+        let retained_manifest = invalid.manifest_path.clone();
+        let boundary = Arc::new(RecordingReloadBoundary::default());
+        let error = expect_reload_error(
+            failure_catalog(invalid, Arc::clone(&boundary)).reload_source(&extension_id, &staging),
+        );
+        assert!(matches!(
+            error,
+            ReloadSourceError::ManifestInvalid { field: "tools" }
+        ));
+        assert_only_retained_manifest_was_read(&boundary, &retained_manifest);
+        assert_reload_error_is_private(&error, &["secret-invalid-manifest", "secret tool"]);
+        assert_staging_is_empty(&staging);
+
+        let changed = write_reload_source(
+            workspace.path(),
+            "identity-changed",
+            "reloadable",
+            b"identity executable",
+            &[],
+            ExtensionSourcePrecedence::Explicit,
+        );
+        let changed_manifest = reload_manifest(
+            "secret_changed_identity",
+            vec!["./sidecar".to_owned()],
+            ReloadPolicy::Stateless,
+        );
+        std::fs::write(
+            &changed.manifest_path,
+            toml::to_string(&changed_manifest).unwrap(),
+        )
+        .unwrap();
+        let retained_manifest = changed.manifest_path.clone();
+        let boundary = Arc::new(RecordingReloadBoundary::default());
+        let error = expect_reload_error(
+            failure_catalog(changed, Arc::clone(&boundary)).reload_source(&extension_id, &staging),
+        );
+        assert!(matches!(error, ReloadSourceError::IdentityChanged));
+        assert_only_retained_manifest_was_read(&boundary, &retained_manifest);
+        assert_reload_error_is_private(&error, &["secret_changed_identity"]);
+        assert_staging_is_empty(&staging);
+
+        let empty_command = write_reload_source(
+            workspace.path(),
+            "empty-command",
+            "reloadable",
+            b"unused executable",
+            &[],
+            ExtensionSourcePrecedence::Explicit,
+        );
+        let empty_manifest = reload_manifest("reloadable", Vec::new(), ReloadPolicy::Stateless);
+        std::fs::write(
+            &empty_command.manifest_path,
+            toml::to_string(&empty_manifest).unwrap(),
+        )
+        .unwrap();
+        let retained_manifest = empty_command.manifest_path.clone();
+        let boundary = Arc::new(RecordingReloadBoundary::default());
+        let error = expect_reload_error(
+            failure_catalog(empty_command, Arc::clone(&boundary))
+                .reload_source(&extension_id, &staging),
+        );
+        assert!(matches!(
+            error,
+            ReloadSourceError::CommandResolutionFailed { field: "command" }
+        ));
+        assert_only_retained_manifest_was_read(&boundary, &retained_manifest);
+        assert_staging_is_empty(&staging);
+
+        for (directory, command) in [
+            ("blank-command", "  \t"),
+            ("nul-command", "secret\0command"),
+        ] {
+            let invalid_command = write_reload_source(
+                workspace.path(),
+                directory,
+                "reloadable",
+                b"unused executable",
+                &[],
+                ExtensionSourcePrecedence::Explicit,
+            );
+            let invalid_manifest = reload_manifest(
+                "reloadable",
+                vec![command.to_owned()],
+                ReloadPolicy::Stateless,
+            );
+            std::fs::write(
+                &invalid_command.manifest_path,
+                toml::to_string(&invalid_manifest).unwrap(),
+            )
+            .unwrap();
+            let retained_manifest = invalid_command.manifest_path.clone();
+            let boundary = Arc::new(RecordingReloadBoundary::default());
+            let error = expect_reload_error(
+                failure_catalog(invalid_command, Arc::clone(&boundary))
+                    .reload_source(&extension_id, &staging),
+            );
+            assert!(matches!(
+                error,
+                ReloadSourceError::CommandResolutionFailed { field: "command" }
+            ));
+            assert_only_retained_manifest_was_read(&boundary, &retained_manifest);
+            assert_reload_error_is_private(&error, &[command]);
+            assert_staging_is_empty(&staging);
+        }
+
+        let missing_executable = write_reload_source(
+            workspace.path(),
+            "missing-executable",
+            "reloadable",
+            b"soon removed",
+            &["--secret-missing-argument"],
+            ExtensionSourcePrecedence::Explicit,
+        );
+        let secret_executable = missing_executable.extension_dir.join("sidecar");
+        std::fs::remove_file(&secret_executable).unwrap();
+        let retained_manifest = missing_executable.manifest_path.clone();
+        let boundary = Arc::new(RecordingReloadBoundary::default());
+        let error = expect_reload_error(
+            failure_catalog(missing_executable, Arc::clone(&boundary))
+                .reload_source(&extension_id, &staging),
+        );
+        assert!(matches!(
+            error,
+            ReloadSourceError::ExecutableUnreadable {
+                path_class: "executable"
+            }
+        ));
+        assert_only_retained_manifest_was_read(&boundary, &retained_manifest);
+        assert_reload_error_is_private(&error, &["missing-executable", "secret-missing-argument"]);
+        assert_staging_is_empty(&staging);
+
+        let snapshot_source = write_reload_source(
+            workspace.path(),
+            "snapshot-io",
+            "reloadable",
+            b"snapshot executable",
+            &["--secret-snapshot-argument"],
+            ExtensionSourcePrecedence::Explicit,
+        );
+        let retained_manifest = snapshot_source.manifest_path.clone();
+        let boundary = Arc::new(RecordingReloadBoundary::failing(
+            ReloadSourceOperation::CreateStaging,
+        ));
+        let error = expect_reload_error(
+            failure_catalog(snapshot_source, Arc::clone(&boundary))
+                .reload_source(&extension_id, &staging),
+        );
+        assert!(matches!(
+            error,
+            ReloadSourceError::SnapshotIo {
+                operation: "create_staging"
+            }
+        ));
+        assert_only_retained_manifest_was_read(&boundary, &retained_manifest);
+        assert_reload_error_is_private(
+            &error,
+            &[
+                "PRIVATE_BOUNDARY_OS_ERROR",
+                "secret-snapshot-argument",
+                "PRIVATE_LOWER_PRECEDENCE_MANIFEST",
+            ],
+        );
+        assert_staging_is_empty(&staging);
+
+        let publish_source = write_reload_source(
+            workspace.path(),
+            "snapshot-publish",
+            "reloadable",
+            b"publish executable",
+            &["--secret-publish-argument"],
+            ExtensionSourcePrecedence::Explicit,
+        );
+        let retained_manifest = publish_source.manifest_path.clone();
+        let boundary = Arc::new(RecordingReloadBoundary::failing(
+            ReloadSourceOperation::Publish,
+        ));
+        let error = expect_reload_error(
+            failure_catalog(publish_source, Arc::clone(&boundary))
+                .reload_source(&extension_id, &staging),
+        );
+        assert!(matches!(
+            error,
+            ReloadSourceError::SnapshotPublish {
+                operation: "publish"
+            }
+        ));
+        assert_only_retained_manifest_was_read(&boundary, &retained_manifest);
+        assert_reload_error_is_private(
+            &error,
+            &[
+                "PRIVATE_BOUNDARY_OS_ERROR",
+                "--secret-publish-argument",
+                "PRIVATE_LOWER_PRECEDENCE_MANIFEST",
+            ],
+        );
+        assert_staging_is_empty(&staging);
+    }
+
+    #[cfg(feature = "startup-test-hooks")]
+    #[test]
+    fn reload_milestones_are_serialized_bounded_and_fail_closed() {
+        let control = TempDir::new().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--ignored")
+            .arg("--exact")
+            .arg("adapters::extension::discovery::tests::reload_source_milestone_logging_helper")
+            .arg("--nocapture")
+            .env("TOWER_TEST_HELPER_CONTROL_DIR", control.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "real reload milestone helper failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let lines = std::fs::read_to_string(control.path().join("host_reload.jsonl")).unwrap();
+        assert_eq!(lines.lines().count(), 32);
+        assert_eq!(
+            lines
+                .lines()
+                .filter(|line| *line == r#"{"milestone":"source_read"}"#)
+                .count(),
+            16
+        );
+        assert_eq!(
+            lines
+                .lines()
+                .filter(|line| *line == r#"{"milestone":"pin"}"#)
+                .count(),
+            16
+        );
+
+        let not_a_directory = control.path().join("not-a-directory");
+        std::fs::write(&not_a_directory, b"occupied").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--ignored")
+            .arg("--exact")
+            .arg("adapters::extension::discovery::tests::reload_source_logging_failure_helper")
+            .arg("--nocapture")
+            .env("TOWER_TEST_HELPER_CONTROL_DIR", &not_a_directory)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "real reload must fail closed on a configured recorder error: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(feature = "startup-test-hooks")]
+    #[test]
+    #[ignore = "subprocess helper for isolated reload milestone environment"]
+    fn reload_source_milestone_logging_helper() {
+        let control_dir = PathBuf::from(
+            std::env::var_os("TOWER_TEST_HELPER_CONTROL_DIR")
+                .expect("parent must configure the reload milestone directory"),
+        );
+        let workspace = TempDir::new().unwrap();
+        let staging = workspace.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let source = write_reload_source(
+            workspace.path(),
+            "selected",
+            "reloadable",
+            b"instrumented executable",
+            &["--bounded-argument"],
+            ExtensionSourcePrecedence::Explicit,
+        );
+        let catalog = Arc::new(ExtensionSourceCatalog::new(vec![source]));
+        let extension_id = ExtensionId::new("reloadable");
+
+        catalog.discovered_build_id(&extension_id).unwrap();
+        assert!(
+            !control_dir.join("host_reload.jsonl").exists(),
+            "initial generation discovery must not emit reload milestones"
+        );
+
+        let mut reloads = Vec::new();
+        for _ in 0..16 {
+            let catalog = Arc::clone(&catalog);
+            let extension_id = extension_id.clone();
+            let staging = staging.clone();
+            reloads.push(std::thread::spawn(move || {
+                let (_, pinned) = catalog.reload_source(&extension_id, &staging).unwrap();
+                drop(pinned);
+            }));
+        }
+        for reload in reloads {
+            reload.join().unwrap();
+        }
+    }
+
+    #[cfg(feature = "startup-test-hooks")]
+    #[test]
+    #[ignore = "subprocess helper for isolated reload milestone environment"]
+    fn reload_source_logging_failure_helper() {
+        let workspace = TempDir::new().unwrap();
+        let staging = workspace.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let source = write_reload_source(
+            workspace.path(),
+            "selected",
+            "reloadable",
+            b"must not be pinned",
+            &[],
+            ExtensionSourcePrecedence::Explicit,
+        );
+        std::fs::remove_file(&source.manifest_path).unwrap();
+        let error = expect_reload_error(
+            ExtensionSourceCatalog::new(vec![source])
+                .reload_source(&ExtensionId::new("reloadable"), &staging),
+        );
+        assert!(matches!(
+            error,
+            ReloadSourceError::SnapshotIo {
+                operation: "record_milestone"
+            }
+        ));
+        assert_staging_is_empty(&staging);
     }
 
     // ── RED-1 → GREEN-1: resolve_extension_dirs ───────────────────────────────
@@ -1481,8 +3033,6 @@ activation = "lazy"
 
     // ── RED-7 → GREEN-7: load_extensions_into_registry (integration) ─────────
     // These tests use only fake/in-memory instances, never real spawning.
-
-    use std::sync::{Arc, Mutex};
 
     use super::super::host_deps::{HostDeps, UnsupportedApplyEditsHost};
     use crate::adapters::formatter::NoOpFormatQueue;
@@ -3190,6 +4740,7 @@ done
             tools: vec![],
             events: EventsSection::default(),
             capabilities: CapabilitiesSection::default(),
+            reload: extension_protocol::ReloadPolicy::Unsupported,
         };
         let ext_dir = Path::new("/ws/.tower/extensions/test");
         let resolved = resolve_command_paths(manifest, ext_dir);
@@ -3210,6 +4761,7 @@ done
             tools: vec![],
             events: EventsSection::default(),
             capabilities: CapabilitiesSection::default(),
+            reload: extension_protocol::ReloadPolicy::Unsupported,
         };
         let ext_dir = Path::new("/ws/.tower/extensions/test");
         let resolved = resolve_command_paths(manifest, ext_dir);
@@ -3232,6 +4784,7 @@ done
             tools: vec![],
             events: EventsSection::default(),
             capabilities: CapabilitiesSection::default(),
+            reload: extension_protocol::ReloadPolicy::Unsupported,
         };
         let ext_dir = Path::new("/ws/.tower/extensions/ast");
         let resolved = resolve_command_paths(manifest, ext_dir);

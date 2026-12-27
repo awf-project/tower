@@ -9,6 +9,7 @@
 //! - `adapters` — spec 02: in-memory fakes; specs 04/05/11: real adapters.
 
 pub mod adapters;
+pub mod application;
 pub mod domain;
 pub mod ports;
 

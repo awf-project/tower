@@ -48,9 +48,13 @@
 //! Trade-off: `Mutex` adds one word of overhead per instance; negligible.
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, Mutex, TryLockError};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Condvar, Mutex, TryLockError, Weak};
+use std::time::{Duration, Instant};
 
-use extension_protocol::{ExtensionFault, ExtensionManifest, ToolDecl};
+use extension_protocol::{ExtensionFault, ExtensionManifest, InitResult, ToolDecl};
 use serde_json::Value;
 
 use crate::domain::FileId;
@@ -215,6 +219,633 @@ impl CancellationSignal for NeverCancelled {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ExtensionBuildId(String);
+
+impl ExtensionBuildId {
+    pub fn from_digest(digest: [u8; 32]) -> Self {
+        let mut encoded = String::with_capacity(64);
+        for byte in digest {
+            write!(&mut encoded, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        Self(encoded)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ExtensionBuildId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::fmt::Display for ExtensionBuildId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ExtensionProcessGeneration(u64);
+
+impl ExtensionProcessGeneration {
+    pub fn new(generation: u64) -> Self {
+        Self(generation)
+    }
+
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for ExtensionProcessGeneration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[derive(Clone)]
+pub struct ExtensionSlot {
+    shared: Arc<SlotShared>,
+}
+
+#[derive(Clone)]
+pub(crate) struct WeakExtensionSlot {
+    shared: Weak<SlotShared>,
+}
+
+impl WeakExtensionSlot {
+    pub(crate) fn upgrade(&self) -> Option<ExtensionSlot> {
+        self.shared.upgrade().map(|shared| ExtensionSlot { shared })
+    }
+}
+
+pub struct ReloadToken {
+    shared: Weak<SlotShared>,
+    id: u64,
+    expected: ExtensionProcessGeneration,
+}
+
+pub struct ExtensionCallLease {
+    shared: Arc<SlotShared>,
+    instance: Arc<Mutex<Box<dyn ExtensionInstance>>>,
+    _generation: ExtensionProcessGeneration,
+}
+
+#[derive(Clone)]
+pub struct ExtensionGeneration {
+    instance: Arc<Mutex<Box<dyn ExtensionInstance>>>,
+    contract_source: Option<Arc<(ExtensionManifest, InitResult)>>,
+    build_id: ExtensionBuildId,
+    generation: ExtensionProcessGeneration,
+    activation: Option<Arc<dyn Fn(WeakExtensionSlot) + Send + Sync>>,
+}
+
+struct SlotShared {
+    state: Mutex<SlotState>,
+    changed: Condvar,
+}
+
+struct SlotState {
+    current: ExtensionGeneration,
+    reload: Option<ReloadState>,
+    next_reload_id: u64,
+    active_calls: usize,
+    stopping: bool,
+    quarantined: bool,
+}
+
+struct ReloadState {
+    id: u64,
+    expected: ExtensionProcessGeneration,
+    paused: bool,
+}
+
+impl ExtensionGeneration {
+    pub fn new(
+        instance: Box<dyn ExtensionInstance>,
+        build_id: ExtensionBuildId,
+        generation: ExtensionProcessGeneration,
+    ) -> Self {
+        let contract_source = instance.initialized_contract_source().map(Arc::new);
+        Self {
+            instance: Arc::new(Mutex::new(instance)),
+            contract_source,
+            build_id,
+            generation,
+            activation: None,
+        }
+    }
+
+    pub(crate) fn with_activation(
+        mut self,
+        activation: Arc<dyn Fn(WeakExtensionSlot) + Send + Sync>,
+    ) -> Self {
+        self.activation = Some(activation);
+        self
+    }
+
+    fn activate(&self, slot: WeakExtensionSlot) {
+        if let Some(activation) = &self.activation {
+            activation(slot);
+        }
+    }
+
+    pub fn routing_instance(&self) -> Arc<Mutex<Box<dyn ExtensionInstance>>> {
+        Arc::clone(&self.instance)
+    }
+
+    pub fn contract_source(&self) -> Option<(ExtensionManifest, InitResult)> {
+        self.contract_source
+            .as_ref()
+            .map(|source| source.as_ref().clone())
+            .or_else(|| {
+                self.instance
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .initialized_contract_source()
+            })
+    }
+
+    pub(crate) fn replace_routing_instance(mut self, instance: Box<dyn ExtensionInstance>) -> Self {
+        self.instance = Arc::new(Mutex::new(instance));
+        self
+    }
+
+    pub(crate) fn with_process_generation(&self, generation: ExtensionProcessGeneration) -> Self {
+        Self {
+            instance: Arc::clone(&self.instance),
+            contract_source: self.contract_source.clone(),
+            build_id: self.build_id.clone(),
+            generation,
+            activation: self.activation.clone(),
+        }
+    }
+
+    pub fn build_id(&self) -> &ExtensionBuildId {
+        &self.build_id
+    }
+
+    pub fn generation(&self) -> ExtensionProcessGeneration {
+        self.generation
+    }
+
+    pub fn shutdown_until(self, deadline: Instant) -> Result<(), ExtensionFault> {
+        self.instance
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .shutdown_until(deadline)
+    }
+}
+
+pub struct CommitGenerationError {
+    error: ExtensionSlotError,
+    candidate: ExtensionGeneration,
+}
+
+impl CommitGenerationError {
+    pub fn into_parts(self) -> (ExtensionSlotError, ExtensionGeneration) {
+        (self.error, self.candidate)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionSlotError {
+    ReloadInProgress,
+    Quarantined,
+    Stopping,
+    Cancelled,
+    DrainDeadlineExceeded,
+    GenerationChanged,
+}
+
+impl ExtensionSlot {
+    fn new(generation: ExtensionGeneration) -> Self {
+        let slot = Self {
+            shared: Arc::new(SlotShared {
+                state: Mutex::new(SlotState {
+                    current: generation,
+                    reload: None,
+                    next_reload_id: 1,
+                    active_calls: 0,
+                    stopping: false,
+                    quarantined: false,
+                }),
+                changed: Condvar::new(),
+            }),
+        };
+        slot.current_generation().activate(slot.downgrade());
+        slot
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakExtensionSlot {
+        WeakExtensionSlot {
+            shared: Arc::downgrade(&self.shared),
+        }
+    }
+
+    pub fn try_begin_reload(
+        &self,
+        expected: ExtensionProcessGeneration,
+    ) -> Result<ReloadToken, ExtensionSlotError> {
+        let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.stopping {
+            return Err(ExtensionSlotError::Stopping);
+        }
+        if state.quarantined {
+            return Err(ExtensionSlotError::Quarantined);
+        }
+        if state.reload.is_some() {
+            return Err(ExtensionSlotError::ReloadInProgress);
+        }
+        if state.current.generation() != expected {
+            return Err(ExtensionSlotError::GenerationChanged);
+        }
+        let id = state.next_reload_id;
+        state.next_reload_id = state.next_reload_id.wrapping_add(1);
+        state.reload = Some(ReloadState {
+            id,
+            expected,
+            paused: false,
+        });
+        Ok(ReloadToken {
+            shared: Arc::downgrade(&self.shared),
+            id,
+            expected,
+        })
+    }
+
+    pub fn acquire_call(
+        &self,
+        cancellation: &dyn CancellationSignal,
+    ) -> Result<ExtensionCallLease, ExtensionSlotError> {
+        let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if state.stopping {
+                return Err(ExtensionSlotError::Stopping);
+            }
+            if state.quarantined {
+                return Err(ExtensionSlotError::Quarantined);
+            }
+            if cancellation.is_cancelled() {
+                return Err(ExtensionSlotError::Cancelled);
+            }
+            if !state.reload.as_ref().is_some_and(|reload| reload.paused) {
+                let instance = state.current.routing_instance();
+                let generation = state.current.generation();
+                state.active_calls += 1;
+                return Ok(ExtensionCallLease {
+                    shared: Arc::clone(&self.shared),
+                    instance,
+                    _generation: generation,
+                });
+            }
+            let (next, _) = self
+                .shared
+                .changed
+                .wait_timeout(state, Duration::from_millis(10))
+                .unwrap_or_else(|poison| poison.into_inner());
+            state = next;
+        }
+    }
+
+    pub(crate) fn current_generation(&self) -> ExtensionGeneration {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .current
+            .clone()
+    }
+
+    pub fn pause_admission(&self, token: &ReloadToken) -> Result<(), ExtensionSlotError> {
+        let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        Self::validate_token(&self.shared, &state, token)?;
+        if state.stopping {
+            return Err(ExtensionSlotError::Stopping);
+        }
+        state
+            .reload
+            .as_mut()
+            .expect("validated reload token")
+            .paused = true;
+        Ok(())
+    }
+
+    pub fn wait_for_drain(
+        &self,
+        token: &ReloadToken,
+        deadline: Instant,
+        cancellation: &dyn CancellationSignal,
+    ) -> Result<(), ExtensionSlotError> {
+        let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            Self::validate_token(&self.shared, &state, token)?;
+            if state.stopping {
+                return Err(ExtensionSlotError::GenerationChanged);
+            }
+            if cancellation.is_cancelled() {
+                return Err(ExtensionSlotError::Cancelled);
+            }
+            if state.active_calls == 0 {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(ExtensionSlotError::DrainDeadlineExceeded);
+            }
+            let wait = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(10));
+            let (next, _) = self
+                .shared
+                .changed
+                .wait_timeout(state, wait)
+                .unwrap_or_else(|poison| poison.into_inner());
+            state = next;
+        }
+    }
+
+    pub fn commit_generation(
+        &self,
+        token: ReloadToken,
+        candidate: ExtensionGeneration,
+    ) -> Result<ExtensionGeneration, CommitGenerationError> {
+        let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let valid = Self::validate_token(&self.shared, &state, &token).is_ok()
+            && !state.stopping
+            && state.current.generation() == token.expected
+            && state.active_calls == 0
+            && state.reload.as_ref().is_some_and(|reload| reload.paused);
+        if !valid {
+            let belongs_to_slot = token
+                .shared
+                .upgrade()
+                .is_some_and(|shared| Arc::ptr_eq(&shared, &self.shared));
+            if belongs_to_slot
+                && state
+                    .reload
+                    .as_ref()
+                    .is_some_and(|reload| reload.id == token.id)
+            {
+                state.reload = None;
+                self.shared.changed.notify_all();
+            }
+            return Err(CommitGenerationError {
+                error: ExtensionSlotError::GenerationChanged,
+                candidate,
+            });
+        }
+        let previous = std::mem::replace(&mut state.current, candidate);
+        // Publish the candidate first, then bind supervision and enable
+        // mutation while admission is still locked. A candidate reader can
+        // therefore never observe Active while the prior generation is current.
+        state.current.activate(self.downgrade());
+        state.reload = None;
+        self.shared.changed.notify_all();
+        Ok(previous)
+    }
+
+    pub fn abort_reload(&self, token: ReloadToken) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        if token
+            .shared
+            .upgrade()
+            .is_some_and(|shared| Arc::ptr_eq(&shared, &self.shared))
+            && state
+                .reload
+                .as_ref()
+                .is_some_and(|reload| reload.id == token.id)
+        {
+            state.reload = None;
+            self.shared.changed.notify_all();
+        }
+    }
+
+    /// Atomically publish a supervisor-owned replacement after the current
+    /// process generation fails. Any in-progress reload was validated against
+    /// the failed generation and is invalidated before queued admission wakes.
+    pub(crate) fn supervise_generation(
+        &self,
+        expected: ExtensionProcessGeneration,
+        replacement: ExtensionGeneration,
+    ) -> Result<ExtensionGeneration, CommitGenerationError> {
+        let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.stopping {
+            return Err(CommitGenerationError {
+                error: ExtensionSlotError::Stopping,
+                candidate: replacement,
+            });
+        }
+        if state.current.generation() != expected {
+            return Err(CommitGenerationError {
+                error: ExtensionSlotError::GenerationChanged,
+                candidate: replacement,
+            });
+        }
+        let previous = std::mem::replace(&mut state.current, replacement);
+        state.reload = None;
+        self.shared.changed.notify_all();
+        Ok(previous)
+    }
+
+    pub fn stop(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.stopping = true;
+        state.reload = None;
+        self.shared.changed.notify_all();
+    }
+
+    fn validate_token(
+        shared: &Arc<SlotShared>,
+        state: &SlotState,
+        token: &ReloadToken,
+    ) -> Result<(), ExtensionSlotError> {
+        let belongs_to_slot = token
+            .shared
+            .upgrade()
+            .is_some_and(|owner| Arc::ptr_eq(&owner, shared));
+        let matches_reload = state
+            .reload
+            .as_ref()
+            .is_some_and(|reload| reload.id == token.id && reload.expected == token.expected);
+        if belongs_to_slot && matches_reload && state.current.generation() == token.expected {
+            Ok(())
+        } else {
+            Err(ExtensionSlotError::GenerationChanged)
+        }
+    }
+
+    fn quarantine(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.quarantined = true;
+        self.shared.changed.notify_all();
+    }
+}
+
+impl ExtensionCallLease {
+    pub(crate) fn routing_instance(&self) -> Arc<Mutex<Box<dyn ExtensionInstance>>> {
+        Arc::clone(&self.instance)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> ExtensionProcessGeneration {
+        self._generation
+    }
+}
+
+impl Drop for ExtensionCallLease {
+    fn drop(&mut self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.active_calls = state.active_calls.saturating_sub(1);
+        self.shared.changed.notify_all();
+    }
+}
+
+pub struct EventFence {
+    state: EventFenceState,
+}
+
+enum EventFenceState {
+    Idle,
+    Armed {
+        generation: ExtensionProcessGeneration,
+        cut: u64,
+        capacity: NonZeroUsize,
+        buffered: Vec<(u64, extension_protocol::Event)>,
+    },
+    Cancelled {
+        generation: ExtensionProcessGeneration,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventFenceError {
+    AlreadyArmed,
+    CapacityExceeded,
+    GenerationMismatch,
+    Cancelled,
+}
+
+impl EventFence {
+    pub fn new() -> Self {
+        Self {
+            state: EventFenceState::Idle,
+        }
+    }
+
+    pub fn arm(
+        &mut self,
+        candidate_generation: ExtensionProcessGeneration,
+        cut: u64,
+        capacity: NonZeroUsize,
+    ) -> Result<(), EventFenceError> {
+        if !matches!(self.state, EventFenceState::Idle) {
+            return Err(EventFenceError::AlreadyArmed);
+        }
+        self.state = EventFenceState::Armed {
+            generation: candidate_generation,
+            cut,
+            capacity,
+            buffered: Vec::with_capacity(capacity.get()),
+        };
+        Ok(())
+    }
+
+    pub fn accept(
+        &mut self,
+        candidate_generation: ExtensionProcessGeneration,
+        sequence: u64,
+        event: extension_protocol::Event,
+    ) -> Result<(), EventFenceError> {
+        match &mut self.state {
+            EventFenceState::Idle => Err(EventFenceError::GenerationMismatch),
+            EventFenceState::Cancelled { generation } => {
+                if *generation == candidate_generation {
+                    Err(EventFenceError::Cancelled)
+                } else {
+                    Err(EventFenceError::GenerationMismatch)
+                }
+            }
+            EventFenceState::Armed {
+                generation,
+                cut,
+                capacity,
+                buffered,
+            } => {
+                if *generation != candidate_generation {
+                    return Err(EventFenceError::GenerationMismatch);
+                }
+                if sequence <= *cut {
+                    return Ok(());
+                }
+                if buffered.len() == capacity.get() {
+                    return Err(EventFenceError::CapacityExceeded);
+                }
+                buffered.push((sequence, event));
+                Ok(())
+            }
+        }
+    }
+
+    pub fn take_buffered(
+        &mut self,
+        candidate_generation: ExtensionProcessGeneration,
+    ) -> Result<Vec<(u64, extension_protocol::Event)>, EventFenceError> {
+        match &mut self.state {
+            EventFenceState::Idle => Err(EventFenceError::GenerationMismatch),
+            EventFenceState::Cancelled { generation } => {
+                if *generation == candidate_generation {
+                    Err(EventFenceError::Cancelled)
+                } else {
+                    Err(EventFenceError::GenerationMismatch)
+                }
+            }
+            EventFenceState::Armed {
+                generation,
+                buffered,
+                ..
+            } => {
+                if *generation != candidate_generation {
+                    return Err(EventFenceError::GenerationMismatch);
+                }
+                Ok(std::mem::take(buffered))
+            }
+        }
+    }
+
+    pub fn cancel(
+        &mut self,
+        candidate_generation: ExtensionProcessGeneration,
+    ) -> Result<(), EventFenceError> {
+        let generation = match &self.state {
+            EventFenceState::Idle => return Err(EventFenceError::GenerationMismatch),
+            EventFenceState::Cancelled { generation } => {
+                return if *generation == candidate_generation {
+                    Err(EventFenceError::Cancelled)
+                } else {
+                    Err(EventFenceError::GenerationMismatch)
+                };
+            }
+            EventFenceState::Armed { generation, .. } => *generation,
+        };
+        if generation != candidate_generation {
+            return Err(EventFenceError::GenerationMismatch);
+        }
+        self.state = EventFenceState::Cancelled { generation };
+        Ok(())
+    }
+}
+
+impl Default for EventFence {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ── ExtensionInstance ─────────────────────────────────────────────────────────
 
 /// The host-side abstraction over a single running extension (spec 22 U3).
@@ -239,6 +870,14 @@ pub trait ExtensionInstance: Send {
     /// The manifest is immutable for the extension's lifetime: tools and event
     /// subscriptions do not change after registration.
     fn manifest(&self) -> &ExtensionManifest;
+
+    fn initialized_contract_source(&self) -> Option<(ExtensionManifest, InitResult)> {
+        None
+    }
+
+    fn discovered_build_id(&self) -> Option<&ExtensionBuildId> {
+        None
+    }
 
     /// Invoke a named tool with the provided parameters.
     ///
@@ -268,16 +907,21 @@ pub trait ExtensionInstance: Send {
     /// Called by the registry on drop or explicit shutdown. Implementations
     /// should send the `shutdown` request and wait for the process to exit.
     fn shutdown(&mut self);
+
+    fn shutdown_until(&mut self, _deadline: Instant) -> Result<(), ExtensionFault> {
+        self.shutdown();
+        Ok(())
+    }
 }
 
 // ── Private handle ────────────────────────────────────────────────────────────
 
 /// Per-extension slot: cached manifest + locked instance + quarantine state.
+#[derive(Clone)]
 struct ExtensionHandle {
     /// Cached (immutable for the extension's lifetime) manifest.
     manifest: ExtensionManifest,
-    /// Live instance, exclusively accessed via Mutex.
-    instance: Arc<Mutex<Box<dyn ExtensionInstance>>>,
+    route: ExtensionRoute,
     /// Consecutive-fault counter for quarantine policy (S1).
     ///
     /// Kept outside the instance mutex so quarantine-only reads don't block on
@@ -292,13 +936,59 @@ struct ExtensionHandle {
     consecutive_faults: Arc<Mutex<u32>>,
 }
 
+#[derive(Clone)]
+enum ExtensionRoute {
+    Legacy(Arc<Mutex<Box<dyn ExtensionInstance>>>),
+    Reloadable(Arc<ExtensionSlot>),
+}
+
 impl ExtensionHandle {
     fn new(instance: Box<dyn ExtensionInstance>) -> Self {
         let manifest = instance.manifest().clone();
         Self {
             manifest,
-            instance: Arc::new(Mutex::new(instance)),
+            route: ExtensionRoute::Legacy(Arc::new(Mutex::new(instance))),
             consecutive_faults: Arc::new(Mutex::new(0)),
+        }
+    }
+
+    fn new_generation(generation: ExtensionGeneration) -> Self {
+        let manifest = generation
+            .routing_instance()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .manifest()
+            .clone();
+        Self {
+            manifest,
+            route: ExtensionRoute::Reloadable(Arc::new(ExtensionSlot::new(generation))),
+            consecutive_faults: Arc::new(Mutex::new(0)),
+        }
+    }
+
+    fn acquire_instance(
+        &self,
+        cancellation: &dyn CancellationSignal,
+    ) -> Result<AcquiredInstance, ExtensionSlotError> {
+        match &self.route {
+            ExtensionRoute::Legacy(instance) => Ok(AcquiredInstance {
+                instance: Arc::clone(instance),
+                _lease: None,
+            }),
+            ExtensionRoute::Reloadable(slot) => {
+                let lease = slot.acquire_call(cancellation)?;
+                Ok(AcquiredInstance {
+                    instance: lease.routing_instance(),
+                    _lease: Some(lease),
+                })
+            }
+        }
+    }
+
+    fn slot(&self) -> Option<Arc<ExtensionSlot>> {
+        match &self.route {
+            ExtensionRoute::Legacy(_) => None,
+            ExtensionRoute::Reloadable(slot) => Some(Arc::clone(slot)),
         }
     }
 
@@ -326,8 +1016,18 @@ impl ExtensionHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         *guard += 1;
+        if *guard >= MAX_CONSECUTIVE_FAILURES
+            && let ExtensionRoute::Reloadable(slot) = &self.route
+        {
+            slot.quarantine();
+        }
         *guard
     }
+}
+
+struct AcquiredInstance {
+    instance: Arc<Mutex<Box<dyn ExtensionInstance>>>,
+    _lease: Option<ExtensionCallLease>,
 }
 
 fn counts_toward_quarantine(fault: &ExtensionFault) -> bool {
@@ -380,7 +1080,21 @@ fn counts_toward_quarantine(fault: &ExtensionFault) -> bool {
 /// ```
 pub struct ExtensionRegistry {
     handles: Vec<ExtensionHandle>,
-    deferred_events: Mutex<Vec<DeferredEvent>>,
+    slots: HashMap<ExtensionId, Arc<ExtensionSlot>>,
+    deferred_events: Arc<Mutex<Vec<DeferredEvent>>>,
+}
+
+pub(crate) struct PreparedExtensionCall {
+    handle: ExtensionHandle,
+    handles: Vec<ExtensionHandle>,
+    deferred_events: Arc<Mutex<Vec<DeferredEvent>>>,
+}
+
+pub(crate) struct PreparedExtensionEvent {
+    handles: Vec<ExtensionHandle>,
+    deferred_events: Arc<Mutex<Vec<DeferredEvent>>>,
+    event_method: &'static str,
+    event: extension_protocol::Event,
 }
 
 struct DeferredEvent {
@@ -404,7 +1118,8 @@ impl ExtensionRegistry {
     pub fn new() -> Self {
         Self {
             handles: Vec::new(),
-            deferred_events: Mutex::new(Vec::new()),
+            slots: HashMap::new(),
+            deferred_events: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -433,6 +1148,49 @@ impl ExtensionRegistry {
 
         self.handles.push(ExtensionHandle::new(instance));
         Ok(())
+    }
+
+    pub fn register_generation(
+        &mut self,
+        generation: ExtensionGeneration,
+    ) -> Result<(), RegistrationError> {
+        let new_name = generation
+            .routing_instance()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .manifest()
+            .name
+            .clone();
+        if self
+            .handles
+            .iter()
+            .any(|handle| handle.manifest.name == new_name)
+        {
+            return Err(RegistrationError::DuplicateName(new_name));
+        }
+        let handle = ExtensionHandle::new_generation(generation);
+        let extension_id = ExtensionId::new(new_name);
+        self.slots.insert(
+            extension_id,
+            handle.slot().expect("generation-backed handle has a slot"),
+        );
+        self.handles.push(handle);
+        Ok(())
+    }
+
+    pub fn resolve_slot_for_tool(
+        &self,
+        namespaced_tool: &str,
+    ) -> Option<(ExtensionId, Arc<ExtensionSlot>, String)> {
+        self.handles.iter().find_map(|handle| {
+            let extension_id = ExtensionId::new(handle.manifest.name.clone());
+            let slot = Arc::clone(self.slots.get(&extension_id)?);
+            handle.manifest.tools.iter().find_map(|tool| {
+                let public_name = format!("tower_{}_{}", handle.manifest.name, tool.name);
+                (public_name == namespaced_tool)
+                    .then(|| (extension_id.clone(), Arc::clone(&slot), tool.name.clone()))
+            })
+        })
     }
 
     /// Return all tools declared by registered extensions, each tagged by
@@ -502,16 +1260,20 @@ impl ExtensionRegistry {
         params: Value,
         cancellation: &dyn CancellationSignal,
     ) -> Result<Value, InvokeError> {
-        // Find the handle that owns this tool.
+        self.prepare_invoke(tool_name)?
+            .invoke(tool_name, params, cancellation)
+    }
+
+    pub(crate) fn prepare_invoke(
+        &self,
+        tool_name: &str,
+    ) -> Result<PreparedExtensionCall, InvokeError> {
         let handle = self
             .handles
             .iter()
             .find(|h| h.manifest.tools.iter().any(|t| t.name == tool_name))
             .ok_or_else(|| InvokeError::ToolNotFound(tool_name.to_owned()))?;
-
-        let result = Self::invoke_handle(handle, tool_name, params, cancellation);
-        self.drain_deferred_events();
-        result
+        Ok(self.prepare_handle(handle))
     }
 
     /// Invoke a tool declared by a specific extension.
@@ -526,6 +1288,15 @@ impl ExtensionRegistry {
         params: Value,
         cancellation: &dyn CancellationSignal,
     ) -> Result<Value, InvokeError> {
+        self.prepare_invoke_extension(extension_id, tool_name)?
+            .invoke(tool_name, params, cancellation)
+    }
+
+    pub(crate) fn prepare_invoke_extension(
+        &self,
+        extension_id: &ExtensionId,
+        tool_name: &str,
+    ) -> Result<PreparedExtensionCall, InvokeError> {
         let handle = self
             .handles
             .iter()
@@ -534,10 +1305,68 @@ impl ExtensionRegistry {
                     && h.manifest.tools.iter().any(|t| t.name == tool_name)
             })
             .ok_or_else(|| InvokeError::ToolNotFound(tool_name.to_owned()))?;
+        Ok(self.prepare_handle(handle))
+    }
 
-        let result = Self::invoke_handle(handle, tool_name, params, cancellation);
-        self.drain_deferred_events();
-        result
+    fn prepare_handle(&self, handle: &ExtensionHandle) -> PreparedExtensionCall {
+        PreparedExtensionCall {
+            handle: handle.clone(),
+            handles: self.handles.clone(),
+            deferred_events: Arc::clone(&self.deferred_events),
+        }
+    }
+
+    pub(crate) fn prepare_file_indexed(
+        &self,
+        id: FileId,
+        path: &crate::domain::RelativePath,
+    ) -> PreparedExtensionEvent {
+        self.prepare_event(
+            "event/fileIndexed",
+            extension_protocol::Event::FileIndexed {
+                file_id: id.index() as u64,
+                path: path.as_str().to_owned(),
+            },
+        )
+    }
+
+    pub(crate) fn prepare_file_changed(
+        &self,
+        id: FileId,
+        path: &crate::domain::RelativePath,
+    ) -> PreparedExtensionEvent {
+        self.prepare_event(
+            "event/fileChanged",
+            extension_protocol::Event::FileChanged {
+                file_id: id.index() as u64,
+                path: path.as_str().to_owned(),
+            },
+        )
+    }
+
+    pub(crate) fn prepare_file_deleted(
+        &self,
+        path: &crate::domain::RelativePath,
+    ) -> PreparedExtensionEvent {
+        self.prepare_event(
+            "event/fileDeleted",
+            extension_protocol::Event::FileDeleted {
+                path: path.as_str().to_owned(),
+            },
+        )
+    }
+
+    fn prepare_event(
+        &self,
+        event_method: &'static str,
+        event: extension_protocol::Event,
+    ) -> PreparedExtensionEvent {
+        PreparedExtensionEvent {
+            handles: self.handles.clone(),
+            deferred_events: Arc::clone(&self.deferred_events),
+            event_method,
+            event,
+        }
     }
 
     fn invoke_handle(
@@ -546,7 +1375,14 @@ impl ExtensionRegistry {
         params: Value,
         cancellation: &dyn CancellationSignal,
     ) -> Result<Value, InvokeError> {
-        let mut instance = handle.instance.lock().unwrap_or_else(|p| p.into_inner());
+        if handle.is_quarantined() {
+            return Err(InvokeError::Fault(ExtensionFault::Quarantined));
+        }
+
+        let acquired = handle
+            .acquire_instance(cancellation)
+            .map_err(slot_error_to_invoke_error)?;
+        let mut instance = acquired.instance.lock().unwrap_or_else(|p| p.into_inner());
         if handle.is_quarantined() {
             return Err(InvokeError::Fault(ExtensionFault::Quarantined));
         }
@@ -580,8 +1416,13 @@ impl ExtensionRegistry {
     /// Faults from individual instances are isolated (UN1): the counter is
     /// incremented, a warning is printed to stderr, and delivery continues to
     /// remaining instances.
-    fn fan_out(&self, event_method: &str, make_event: impl Fn() -> extension_protocol::Event) {
-        for handle in &self.handles {
+    fn fan_out(
+        handles: &[ExtensionHandle],
+        deferred_events: &Mutex<Vec<DeferredEvent>>,
+        event_method: &str,
+        make_event: impl Fn() -> extension_protocol::Event,
+    ) {
+        for handle in handles {
             if !handle
                 .manifest
                 .events
@@ -597,11 +1438,15 @@ impl ExtensionRegistry {
             }
 
             let event = make_event();
-            let mut instance = match handle.instance.try_lock() {
+            let acquired = match handle.acquire_instance(&NeverCancelled) {
+                Ok(acquired) => acquired,
+                Err(_) => continue,
+            };
+            let mut instance = match acquired.instance.try_lock() {
                 Ok(instance) => instance,
                 Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
                 Err(TryLockError::WouldBlock) => {
-                    self.deferred_events
+                    deferred_events
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .push(DeferredEvent {
@@ -634,13 +1479,13 @@ impl ExtensionRegistry {
         }
     }
 
-    fn drain_deferred_events(&self) {
+    fn drain_deferred_events(
+        handles: &[ExtensionHandle],
+        deferred_events: &Mutex<Vec<DeferredEvent>>,
+    ) {
         loop {
             let events = {
-                let mut guard = self
-                    .deferred_events
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
+                let mut guard = deferred_events.lock().unwrap_or_else(|p| p.into_inner());
                 if guard.is_empty() {
                     return;
                 }
@@ -649,8 +1494,7 @@ impl ExtensionRegistry {
 
             let mut still_busy = Vec::new();
             for deferred in events {
-                let Some(handle) = self
-                    .handles
+                let Some(handle) = handles
                     .iter()
                     .find(|handle| handle.manifest.name == deferred.extension_name)
                 else {
@@ -659,7 +1503,11 @@ impl ExtensionRegistry {
                 if handle.is_quarantined() {
                     continue;
                 }
-                let mut instance = match handle.instance.try_lock() {
+                let acquired = match handle.acquire_instance(&NeverCancelled) {
+                    Ok(acquired) => acquired,
+                    Err(_) => continue,
+                };
+                let mut instance = match acquired.instance.try_lock() {
                     Ok(instance) => instance,
                     Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
                     Err(TryLockError::WouldBlock) => {
@@ -687,12 +1535,50 @@ impl ExtensionRegistry {
             }
 
             if !still_busy.is_empty() {
-                self.deferred_events
+                deferred_events
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .extend(still_busy);
                 return;
             }
+        }
+    }
+}
+
+impl PreparedExtensionCall {
+    pub(crate) fn invoke(
+        self,
+        tool_name: &str,
+        params: Value,
+        cancellation: &dyn CancellationSignal,
+    ) -> Result<Value, InvokeError> {
+        let result =
+            ExtensionRegistry::invoke_handle(&self.handle, tool_name, params, cancellation);
+        ExtensionRegistry::drain_deferred_events(&self.handles, &self.deferred_events);
+        result
+    }
+}
+
+impl PreparedExtensionEvent {
+    pub(crate) fn deliver(self) {
+        ExtensionRegistry::fan_out(
+            &self.handles,
+            &self.deferred_events,
+            self.event_method,
+            || self.event.clone(),
+        );
+    }
+}
+
+fn slot_error_to_invoke_error(error: ExtensionSlotError) -> InvokeError {
+    match error {
+        ExtensionSlotError::Cancelled => InvokeError::Cancelled,
+        ExtensionSlotError::Quarantined => InvokeError::Fault(ExtensionFault::Quarantined),
+        ExtensionSlotError::Stopping
+        | ExtensionSlotError::ReloadInProgress
+        | ExtensionSlotError::DrainDeadlineExceeded
+        | ExtensionSlotError::GenerationChanged => {
+            InvokeError::Fault(ExtensionFault::Crashed { code: None })
         }
     }
 }
@@ -717,7 +1603,17 @@ impl Drop for ExtensionRegistry {
     /// Shut down every extension instance cleanly before dropping.
     fn drop(&mut self) {
         for handle in &mut self.handles {
-            if let Ok(mut inst) = handle.instance.lock() {
+            if let ExtensionRoute::Reloadable(slot) = &handle.route {
+                slot.stop();
+            }
+            let instance = match &handle.route {
+                ExtensionRoute::Legacy(instance) => Arc::clone(instance),
+                ExtensionRoute::Reloadable(slot) => {
+                    let state = slot.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    state.current.routing_instance()
+                }
+            };
+            if let Ok(mut inst) = instance.lock() {
                 inst.shutdown();
             }
         }
@@ -729,40 +1625,21 @@ impl ExtensionHostPort for ExtensionRegistry {
     ///
     /// Fans out `event/fileIndexed` to all subscribed instances.
     fn on_file_indexed(&self, id: FileId, path: &crate::domain::RelativePath) {
-        let file_id = id.index() as u64;
-        let path_str = path.as_str().to_owned();
-        self.fan_out("event/fileIndexed", || {
-            extension_protocol::Event::FileIndexed {
-                file_id,
-                path: path_str.clone(),
-            }
-        });
+        self.prepare_file_indexed(id, path).deliver();
     }
 
     /// Called after a file's content has changed (EV2).
     ///
     /// Fans out `event/fileChanged` to all subscribed instances.
     fn on_file_changed(&self, id: FileId, path: &crate::domain::RelativePath) {
-        let file_id = id.index() as u64;
-        let path_str = path.as_str().to_owned();
-        self.fan_out("event/fileChanged", || {
-            extension_protocol::Event::FileChanged {
-                file_id,
-                path: path_str.clone(),
-            }
-        });
+        self.prepare_file_changed(id, path).deliver();
     }
 
     /// Called after a file has been deleted (spec 27 EV1).
     ///
     /// Fans out `event/fileDeleted` to all subscribed instances.
     fn on_file_deleted(&self, path: &crate::domain::RelativePath) {
-        let path_str = path.as_str().to_owned();
-        self.fan_out("event/fileDeleted", || {
-            extension_protocol::Event::FileDeleted {
-                path: path_str.clone(),
-            }
-        });
+        self.prepare_file_deleted(path).deliver();
     }
 
     fn declared_tools(&self) -> Vec<(ExtensionId, ToolDecl)> {
@@ -787,21 +1664,32 @@ impl ExtensionHostPort for ExtensionRegistry {
     ) -> Result<Value, InvokeError> {
         Self::invoke_extension(self, extension_id, tool_name, params, cancellation)
     }
+
+    fn extension_slot(&self, extension_id: &ExtensionId) -> Option<Arc<ExtensionSlot>> {
+        self.slots.get(extension_id).cloned()
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
-    use extension_protocol::{Event, ExtensionFault, ExtensionManifest, TimeoutDetail, ToolDecl};
+    use extension_protocol::{
+        Capability, Event, ExtensionFault, ExtensionManifest, InitResult, TimeoutDetail, ToolDecl,
+    };
     use serde_json::Value;
 
     use super::{
-        CancellationSignal, ExtensionApplicationError, ExtensionCallError, ExtensionId,
-        ExtensionInstance, ExtensionRegistry, InvokeError, MAX_CONSECUTIVE_FAILURES,
-        NeverCancelled, RegistrationError,
+        CancellationSignal, EventFence, EventFenceError, ExtensionApplicationError,
+        ExtensionBuildId, ExtensionCallError, ExtensionGeneration, ExtensionId, ExtensionInstance,
+        ExtensionProcessGeneration, ExtensionRegistry, ExtensionSlot, ExtensionSlotError,
+        InvokeError, MAX_CONSECUTIVE_FAILURES, NeverCancelled, RegistrationError,
     };
     use crate::domain::{FileId, RelativePath};
     use crate::ports::ExtensionHostPort;
@@ -820,6 +1708,7 @@ mod tests {
                 subscribe: events.into_iter().map(str::to_owned).collect(),
             },
             capabilities: CapabilitiesSection::default(),
+            reload: extension_protocol::ReloadPolicy::Unsupported,
         }
     }
 
@@ -851,6 +1740,890 @@ mod tests {
 
     fn crash_fault() -> ExtensionFault {
         ExtensionFault::Crashed { code: Some(1) }
+    }
+
+    fn build_id(byte: u8) -> ExtensionBuildId {
+        ExtensionBuildId::from_digest([byte; 32])
+    }
+
+    fn generation(name: &str, tool: &str, process_generation: u64) -> ExtensionGeneration {
+        ExtensionGeneration::new(
+            Box::new(TaggedExtension {
+                manifest: make_manifest(name, vec![make_tool(tool)], vec![]),
+                tag: format!("{name}@{process_generation}"),
+            }),
+            build_id(process_generation as u8),
+            ExtensionProcessGeneration::new(process_generation),
+        )
+    }
+
+    fn changed_event(sequence: u64) -> Event {
+        Event::FileChanged {
+            file_id: sequence,
+            path: format!("src/{sequence}.rs"),
+        }
+    }
+
+    struct ObservedCancellation {
+        cancelled: AtomicBool,
+        observed: Mutex<Option<mpsc::Sender<()>>>,
+    }
+
+    impl ObservedCancellation {
+        fn new(observed: mpsc::Sender<()>) -> Self {
+            Self {
+                cancelled: AtomicBool::new(false),
+                observed: Mutex::new(Some(observed)),
+            }
+        }
+
+        fn cancel(&self) {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl CancellationSignal for ObservedCancellation {
+        fn is_cancelled(&self) -> bool {
+            if let Some(observed) = self.observed.lock().unwrap().take() {
+                let _ = observed.send(());
+            }
+            self.cancelled.load(Ordering::SeqCst)
+        }
+    }
+
+    struct ContractSourceExtension {
+        routing_manifest: ExtensionManifest,
+        source_manifest: ExtensionManifest,
+        source_result: InitResult,
+    }
+
+    impl ExtensionInstance for ContractSourceExtension {
+        fn manifest(&self) -> &ExtensionManifest {
+            &self.routing_manifest
+        }
+
+        fn initialized_contract_source(&self) -> Option<(ExtensionManifest, InitResult)> {
+            Some((self.source_manifest.clone(), self.source_result.clone()))
+        }
+
+        fn call_tool(
+            &mut self,
+            _name: &str,
+            params: Value,
+            _cancellation: &dyn CancellationSignal,
+        ) -> Result<Value, ExtensionCallError> {
+            Ok(params)
+        }
+
+        fn deliver_event(&mut self, _event: Event) -> Result<(), ExtensionFault> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    struct DeadlineShutdownExtension {
+        manifest: ExtensionManifest,
+        calls: Arc<Mutex<Vec<Instant>>>,
+        fault: ExtensionFault,
+    }
+
+    impl ExtensionInstance for DeadlineShutdownExtension {
+        fn manifest(&self) -> &ExtensionManifest {
+            &self.manifest
+        }
+
+        fn call_tool(
+            &mut self,
+            _name: &str,
+            params: Value,
+            _cancellation: &dyn CancellationSignal,
+        ) -> Result<Value, ExtensionCallError> {
+            Ok(params)
+        }
+
+        fn deliver_event(&mut self, _event: Event) -> Result<(), ExtensionFault> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) {
+            panic!("shutdown_until must use the deadline-aware operation")
+        }
+
+        fn shutdown_until(&mut self, deadline: Instant) -> Result<(), ExtensionFault> {
+            self.calls.lock().unwrap().push(deadline);
+            Err(self.fault.clone())
+        }
+    }
+
+    struct BlockingExtension {
+        manifest: ExtensionManifest,
+        calls: Arc<AtomicUsize>,
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl ExtensionInstance for BlockingExtension {
+        fn manifest(&self) -> &ExtensionManifest {
+            &self.manifest
+        }
+
+        fn call_tool(
+            &mut self,
+            _name: &str,
+            _params: Value,
+            _cancellation: &dyn CancellationSignal,
+        ) -> Result<Value, ExtensionCallError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 1 {
+                self.entered.send(()).unwrap();
+                self.release.recv().unwrap();
+            }
+            Ok(Value::String(self.manifest.name.clone()))
+        }
+
+        fn deliver_event(&mut self, _event: Event) -> Result<(), ExtensionFault> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    struct CountingExtension {
+        manifest: ExtensionManifest,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ExtensionInstance for CountingExtension {
+        fn manifest(&self) -> &ExtensionManifest {
+            &self.manifest
+        }
+
+        fn call_tool(
+            &mut self,
+            _name: &str,
+            _params: Value,
+            _cancellation: &dyn CancellationSignal,
+        ) -> Result<Value, ExtensionCallError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::String(self.manifest.name.clone()))
+        }
+
+        fn deliver_event(&mut self, _event: Event) -> Result<(), ExtensionFault> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    /// A callback fake which probes both routing and admission from another
+    /// thread. A retained registry or slot guard would keep that probe from
+    /// completing before this callback returns.
+    struct ReentrantExtension {
+        manifest: ExtensionManifest,
+        registry: Arc<Mutex<Option<Arc<ExtensionRegistry>>>>,
+        slot: Arc<Mutex<Option<Arc<ExtensionSlot>>>>,
+    }
+
+    impl ExtensionInstance for ReentrantExtension {
+        fn manifest(&self) -> &ExtensionManifest {
+            &self.manifest
+        }
+
+        fn call_tool(
+            &mut self,
+            _name: &str,
+            _params: Value,
+            _cancellation: &dyn CancellationSignal,
+        ) -> Result<Value, ExtensionCallError> {
+            let registry = self
+                .registry
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("test installs the registry before invocation")
+                .clone();
+            let slot = self
+                .slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("test installs the selected slot before invocation")
+                .clone();
+            let (probe_tx, probe_rx) = mpsc::channel();
+            thread::spawn(move || {
+                let resolved_right = registry
+                    .resolve_slot_for_tool("tower_right_shared")
+                    .is_some();
+                let admitted = slot.acquire_call(&NeverCancelled).is_ok();
+                let _ = probe_tx.send((resolved_right, admitted));
+            });
+
+            match probe_rx.recv_timeout(Duration::from_secs(1)) {
+                Ok((true, true)) => Ok(Value::String(self.manifest.name.clone())),
+                Ok(_) => Err(ExtensionCallError::Application(ExtensionApplicationError {
+                    code: -1,
+                    message: "re-entrant registry or slot probe was rejected".to_owned(),
+                    data: None,
+                })),
+                Err(_) => Err(ExtensionCallError::Application(ExtensionApplicationError {
+                    code: -1,
+                    message: "registry or slot guard reached child callback".to_owned(),
+                    data: None,
+                })),
+            }
+        }
+
+        fn deliver_event(&mut self, _event: Event) -> Result<(), ExtensionFault> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    struct TaggedExtension {
+        manifest: ExtensionManifest,
+        tag: String,
+    }
+
+    impl ExtensionInstance for TaggedExtension {
+        fn manifest(&self) -> &ExtensionManifest {
+            &self.manifest
+        }
+
+        fn call_tool(
+            &mut self,
+            _name: &str,
+            _params: Value,
+            _cancellation: &dyn CancellationSignal,
+        ) -> Result<Value, ExtensionCallError> {
+            Ok(Value::String(self.tag.clone()))
+        }
+
+        fn deliver_event(&mut self, _event: Event) -> Result<(), ExtensionFault> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    #[test]
+    fn extension_generation_exposes_raw_initialized_contract() {
+        let routing_manifest = make_manifest("raw", vec![make_tool("allowed")], vec![]);
+        let mut source_manifest = routing_manifest.clone();
+        source_manifest.tools.push(make_tool("unfiltered"));
+        let source_result = InitResult {
+            tools: vec![make_tool("allowed"), make_tool("unfiltered")],
+            events: vec!["event/fileIndexed".to_owned()],
+            capabilities: vec![Capability::ReadFile],
+        };
+        let generation = ExtensionGeneration::new(
+            Box::new(ContractSourceExtension {
+                routing_manifest,
+                source_manifest: source_manifest.clone(),
+                source_result: source_result.clone(),
+            }),
+            build_id(0xab),
+            ExtensionProcessGeneration::new(7),
+        );
+
+        assert_eq!(
+            generation.contract_source(),
+            Some((source_manifest, source_result))
+        );
+        assert_eq!(
+            generation.build_id().as_str(),
+            "abababababababababababababababababababababababababababababababab"
+        );
+        assert_eq!(
+            format!("{:?}", generation.build_id()),
+            generation.build_id().as_str()
+        );
+        assert_eq!(generation.generation().get(), 7);
+    }
+
+    #[test]
+    fn extension_generation_shutdown_uses_the_owned_instance_once() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let fault = ExtensionFault::ProtocolError {
+            message: "shutdown rejected".to_owned(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let generation = ExtensionGeneration::new(
+            Box::new(DeadlineShutdownExtension {
+                manifest: make_manifest("shutdown", vec![], vec![]),
+                calls: Arc::clone(&calls),
+                fault: fault.clone(),
+            }),
+            build_id(1),
+            ExtensionProcessGeneration::new(1),
+        );
+
+        assert_eq!(generation.shutdown_until(deadline), Err(fault));
+        assert_eq!(*calls.lock().unwrap(), vec![deadline]);
+    }
+
+    #[test]
+    fn buffered_events_cross_activation_fence_once() {
+        let candidate = ExtensionProcessGeneration::new(2);
+        let mut fence = EventFence::new();
+        fence
+            .arm(candidate, 10, NonZeroUsize::new(2).unwrap())
+            .unwrap();
+
+        fence.accept(candidate, 10, changed_event(10)).unwrap();
+        fence.accept(candidate, 11, changed_event(11)).unwrap();
+        fence.accept(candidate, 12, changed_event(12)).unwrap();
+        assert_eq!(
+            fence.accept(candidate, 13, changed_event(13)),
+            Err(EventFenceError::CapacityExceeded)
+        );
+        assert_eq!(
+            fence.take_buffered(candidate).unwrap(),
+            vec![(11, changed_event(11)), (12, changed_event(12))]
+        );
+        assert!(fence.take_buffered(candidate).unwrap().is_empty());
+    }
+
+    #[test]
+    fn event_fence_operations_return_exact_typed_errors() {
+        let candidate = ExtensionProcessGeneration::new(4);
+        let other = ExtensionProcessGeneration::new(5);
+        let mut fence = EventFence::new();
+        fence
+            .arm(candidate, 20, NonZeroUsize::new(1).unwrap())
+            .unwrap();
+
+        assert_eq!(
+            fence.arm(candidate, 20, NonZeroUsize::new(1).unwrap()),
+            Err(EventFenceError::AlreadyArmed)
+        );
+        assert_eq!(
+            fence.accept(other, 21, changed_event(21)),
+            Err(EventFenceError::GenerationMismatch)
+        );
+        assert_eq!(
+            fence.take_buffered(other),
+            Err(EventFenceError::GenerationMismatch)
+        );
+        assert_eq!(
+            fence.cancel(other),
+            Err(EventFenceError::GenerationMismatch)
+        );
+        fence.accept(candidate, 21, changed_event(21)).unwrap();
+        assert_eq!(
+            fence.accept(candidate, 22, changed_event(22)),
+            Err(EventFenceError::CapacityExceeded)
+        );
+        assert_eq!(
+            fence.take_buffered(candidate).unwrap(),
+            vec![(21, changed_event(21))]
+        );
+        fence.accept(candidate, 23, changed_event(23)).unwrap();
+        fence.cancel(candidate).unwrap();
+        assert_eq!(
+            fence.accept(candidate, 24, changed_event(24)),
+            Err(EventFenceError::Cancelled)
+        );
+        assert_eq!(
+            fence.take_buffered(candidate),
+            Err(EventFenceError::Cancelled)
+        );
+    }
+
+    #[test]
+    fn legacy_registration_remains_routable_but_not_reloadable() {
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .register(Box::new(IdentifyingExtension::new(
+                "legacy",
+                vec![make_tool("inspect")],
+            )))
+            .unwrap();
+        registry
+            .register_generation(generation("reloadable", "inspect", 9))
+            .unwrap();
+
+        assert_eq!(
+            registry.invoke_extension(
+                &ExtensionId::new("legacy"),
+                "inspect",
+                Value::Null,
+                &NeverCancelled,
+            ),
+            Ok(Value::String("legacy".to_owned()))
+        );
+        assert!(
+            ExtensionHostPort::extension_slot(&registry, &ExtensionId::new("legacy")).is_none()
+        );
+
+        let (owner, slot, local_name) = registry
+            .resolve_slot_for_tool("tower_reloadable_inspect")
+            .expect("metadata-bearing route must resolve");
+        assert_eq!(owner, ExtensionId::new("reloadable"));
+        assert_eq!(local_name, "inspect");
+        assert!(Arc::ptr_eq(
+            &slot,
+            &ExtensionHostPort::extension_slot(&registry, &owner).unwrap()
+        ));
+        let token = slot
+            .try_begin_reload(ExtensionProcessGeneration::new(9))
+            .unwrap();
+        slot.abort_reload(token);
+    }
+
+    #[test]
+    fn routing_generation_rejects_late_process_messages() {
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .register_generation(generation("worker", "run", 1))
+            .unwrap();
+        let (_, slot, _) = registry
+            .resolve_slot_for_tool("tower_worker_run")
+            .expect("reloadable route must resolve");
+        let token = slot
+            .try_begin_reload(ExtensionProcessGeneration::new(1))
+            .unwrap();
+        slot.pause_admission(&token).unwrap();
+        slot.wait_for_drain(
+            &token,
+            Instant::now() + Duration::from_secs(1),
+            &NeverCancelled,
+        )
+        .unwrap();
+        let retired = match slot.commit_generation(token, generation("worker", "run", 2)) {
+            Ok(retired) => retired,
+            Err(_) => panic!("candidate generation must commit"),
+        };
+
+        assert_eq!(retired.generation(), ExtensionProcessGeneration::new(1));
+        assert_eq!(retired.build_id(), &build_id(1));
+        assert_eq!(
+            registry.invoke_extension(
+                &ExtensionId::new("worker"),
+                "run",
+                Value::Null,
+                &NeverCancelled,
+            ),
+            Ok(Value::String("worker@2".to_owned()))
+        );
+        let mut fence = EventFence::new();
+        fence
+            .arm(
+                ExtensionProcessGeneration::new(2),
+                0,
+                NonZeroUsize::new(1).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            fence.accept(
+                retired.generation(),
+                1,
+                Event::FileIndexed {
+                    file_id: 1,
+                    path: "late.rs".to_owned(),
+                },
+            ),
+            Err(EventFenceError::GenerationMismatch)
+        );
+    }
+
+    #[test]
+    fn reload_aborts_when_active_calls_do_not_drain() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .register_generation(ExtensionGeneration::new(
+                Box::new(BlockingExtension {
+                    manifest: make_manifest("blocking", vec![make_tool("run")], vec![]),
+                    calls: Arc::clone(&calls),
+                    entered: entered_tx,
+                    release: release_rx,
+                }),
+                build_id(1),
+                ExtensionProcessGeneration::new(1),
+            ))
+            .unwrap();
+        let registry = Arc::new(registry);
+        let running_registry = Arc::clone(&registry);
+        let running = thread::spawn(move || {
+            running_registry.invoke_extension(
+                &ExtensionId::new("blocking"),
+                "run",
+                Value::Null,
+                &NeverCancelled,
+            )
+        });
+        entered_rx.recv().unwrap();
+
+        let slot =
+            ExtensionHostPort::extension_slot(&*registry, &ExtensionId::new("blocking")).unwrap();
+        let token = slot
+            .try_begin_reload(ExtensionProcessGeneration::new(1))
+            .unwrap();
+        slot.pause_admission(&token).unwrap();
+        assert_eq!(
+            slot.wait_for_drain(&token, Instant::now(), &NeverCancelled),
+            Err(ExtensionSlotError::DrainDeadlineExceeded)
+        );
+        slot.abort_reload(token);
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            running.join().unwrap(),
+            Ok(Value::String("blocking".to_owned()))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            registry.invoke_extension(
+                &ExtensionId::new("blocking"),
+                "run",
+                Value::Null,
+                &NeverCancelled,
+            ),
+            Ok(Value::String("blocking".to_owned()))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn cancelled_queued_call_is_not_dispatched() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let candidate_calls = Arc::new(AtomicUsize::new(0));
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .register_generation(ExtensionGeneration::new(
+                Box::new(CountingExtension {
+                    manifest: make_manifest("queued", vec![make_tool("run")], vec![]),
+                    calls: Arc::clone(&calls),
+                }),
+                build_id(1),
+                ExtensionProcessGeneration::new(1),
+            ))
+            .unwrap();
+        let registry = Arc::new(registry);
+        let slot =
+            ExtensionHostPort::extension_slot(&*registry, &ExtensionId::new("queued")).unwrap();
+        let token = slot
+            .try_begin_reload(ExtensionProcessGeneration::new(1))
+            .unwrap();
+        slot.pause_admission(&token).unwrap();
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let cancellation = Arc::new(ObservedCancellation::new(observed_tx));
+        let queued_registry = Arc::clone(&registry);
+        let queued_cancellation = Arc::clone(&cancellation);
+        let queued = thread::spawn(move || {
+            queued_registry.invoke_extension(
+                &ExtensionId::new("queued"),
+                "run",
+                Value::Null,
+                queued_cancellation.as_ref(),
+            )
+        });
+        observed_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        cancellation.cancel();
+        slot.abort_reload(token);
+
+        assert_eq!(queued.join().unwrap(), Err(InvokeError::Cancelled));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let replacement = ExtensionGeneration::new(
+            Box::new(CountingExtension {
+                manifest: make_manifest("queued", vec![make_tool("run")], vec![]),
+                calls: Arc::clone(&candidate_calls),
+            }),
+            build_id(2),
+            ExtensionProcessGeneration::new(2),
+        );
+        let replacement_token = slot
+            .try_begin_reload(ExtensionProcessGeneration::new(1))
+            .unwrap();
+        slot.pause_admission(&replacement_token).unwrap();
+        slot.wait_for_drain(
+            &replacement_token,
+            Instant::now() + Duration::from_secs(1),
+            &NeverCancelled,
+        )
+        .unwrap();
+        match slot.commit_generation(replacement_token, replacement) {
+            Ok(_) => {}
+            Err(_) => panic!("replacement generation must commit"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(candidate_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn identity_safe_slot_lookup_releases_registry_lock_before_waiting() {
+        let right_calls = Arc::new(AtomicUsize::new(0));
+        let callback_registry = Arc::new(Mutex::new(None));
+        let callback_slot = Arc::new(Mutex::new(None));
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .register_generation(ExtensionGeneration::new(
+                Box::new(ReentrantExtension {
+                    manifest: make_manifest("left", vec![make_tool("shared")], vec![]),
+                    registry: Arc::clone(&callback_registry),
+                    slot: Arc::clone(&callback_slot),
+                }),
+                build_id(1),
+                ExtensionProcessGeneration::new(1),
+            ))
+            .unwrap();
+        registry
+            .register_generation(ExtensionGeneration::new(
+                Box::new(CountingExtension {
+                    manifest: make_manifest("right", vec![make_tool("shared")], vec![]),
+                    calls: Arc::clone(&right_calls),
+                }),
+                build_id(2),
+                ExtensionProcessGeneration::new(2),
+            ))
+            .unwrap();
+        let registry = Arc::new(registry);
+        let (owner, left_slot, local_name) = registry
+            .resolve_slot_for_tool("tower_left_shared")
+            .expect("left namespaced route must resolve");
+        assert_eq!(owner, ExtensionId::new("left"));
+        assert_eq!(local_name, "shared");
+        *callback_registry.lock().unwrap() = Some(Arc::clone(&registry));
+        *callback_slot.lock().unwrap() = Some(Arc::clone(&left_slot));
+        let token = left_slot
+            .try_begin_reload(ExtensionProcessGeneration::new(1))
+            .unwrap();
+        left_slot.pause_admission(&token).unwrap();
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let cancellation = Arc::new(ObservedCancellation::new(observed_tx));
+        let waiting_registry = Arc::clone(&registry);
+        let waiting_cancellation = Arc::clone(&cancellation);
+        let waiting = thread::spawn(move || {
+            waiting_registry.invoke_extension(
+                &ExtensionId::new("left"),
+                "shared",
+                Value::Null,
+                waiting_cancellation.as_ref(),
+            )
+        });
+        observed_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        assert_eq!(
+            registry.invoke_extension(
+                &ExtensionId::new("right"),
+                "shared",
+                Value::Null,
+                &NeverCancelled,
+            ),
+            Ok(Value::String("right".to_owned()))
+        );
+        cancellation.cancel();
+        left_slot.abort_reload(token);
+        assert_eq!(waiting.join().unwrap(), Err(InvokeError::Cancelled));
+        assert_eq!(right_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            registry.invoke_extension(
+                &ExtensionId::new("left"),
+                "shared",
+                Value::Null,
+                &NeverCancelled,
+            ),
+            Ok(Value::String("left".to_owned()))
+        );
+    }
+
+    #[test]
+    fn reload_admission_operations_return_exact_typed_errors() {
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .register_generation(generation("active", "run", 1))
+            .unwrap();
+        let active =
+            ExtensionHostPort::extension_slot(&registry, &ExtensionId::new("active")).unwrap();
+        let active_token = active
+            .try_begin_reload(ExtensionProcessGeneration::new(1))
+            .unwrap();
+        assert!(matches!(
+            active.try_begin_reload(ExtensionProcessGeneration::new(1)),
+            Err(ExtensionSlotError::ReloadInProgress)
+        ));
+        active.pause_admission(&active_token).unwrap();
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let cancellation = Arc::new(ObservedCancellation::new(observed_tx));
+        let waiting_slot = Arc::clone(&active);
+        let waiting_cancellation = Arc::clone(&cancellation);
+        let waiting =
+            thread::spawn(move || waiting_slot.acquire_call(waiting_cancellation.as_ref()));
+        observed_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        cancellation.cancel();
+        active.abort_reload(active_token);
+        assert!(matches!(
+            waiting.join().unwrap(),
+            Err(ExtensionSlotError::Cancelled)
+        ));
+
+        let lease = active.acquire_call(&NeverCancelled).unwrap();
+        let drain_token = active
+            .try_begin_reload(ExtensionProcessGeneration::new(1))
+            .unwrap();
+        active.pause_admission(&drain_token).unwrap();
+        assert_eq!(
+            active.wait_for_drain(&drain_token, Instant::now(), &NeverCancelled),
+            Err(ExtensionSlotError::DrainDeadlineExceeded)
+        );
+        drop(lease);
+        active.abort_reload(drain_token);
+
+        let in_flight = active.acquire_call(&NeverCancelled).unwrap();
+        let changed_token = active
+            .try_begin_reload(ExtensionProcessGeneration::new(1))
+            .unwrap();
+        active.pause_admission(&changed_token).unwrap();
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let paused_cancellation = Arc::new(ObservedCancellation::new(paused_tx));
+        let waiting_slot = Arc::clone(&active);
+        let waiting_cancellation = Arc::clone(&paused_cancellation);
+        let paused_waiter =
+            thread::spawn(move || waiting_slot.acquire_call(waiting_cancellation.as_ref()));
+        paused_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let candidate = generation("active", "run", 2);
+        let candidate_instance = candidate.routing_instance();
+        let failure = match active.commit_generation(changed_token, candidate) {
+            Ok(_) => panic!("active calls must reject the candidate"),
+            Err(failure) => failure,
+        };
+        let (error, recovered) = failure.into_parts();
+        assert_eq!(error, ExtensionSlotError::GenerationChanged);
+        assert_eq!(recovered.generation(), ExtensionProcessGeneration::new(2));
+        assert!(Arc::ptr_eq(
+            &candidate_instance,
+            &recovered.routing_instance(),
+        ));
+        let resumed = paused_waiter
+            .join()
+            .unwrap()
+            .expect("failed commit must release its paused waiter");
+        let resumed_instance = resumed.routing_instance();
+        assert_eq!(
+            resumed_instance
+                .lock()
+                .unwrap()
+                .call_tool("run", Value::Null, &NeverCancelled),
+            Ok(Value::String("active@1".to_owned()))
+        );
+        drop(resumed);
+        drop(in_flight);
+
+        active.stop();
+        assert!(matches!(
+            active.try_begin_reload(ExtensionProcessGeneration::new(1)),
+            Err(ExtensionSlotError::Stopping)
+        ));
+        assert!(matches!(
+            active.acquire_call(&NeverCancelled),
+            Err(ExtensionSlotError::Stopping)
+        ));
+
+        let mut quarantined_registry = ExtensionRegistry::new();
+        quarantined_registry
+            .register_generation(ExtensionGeneration::new(
+                Box::new(CountingFaultExtension::new(
+                    "quarantined",
+                    vec![make_tool("run")],
+                    MAX_CONSECUTIVE_FAILURES,
+                )),
+                build_id(3),
+                ExtensionProcessGeneration::new(3),
+            ))
+            .unwrap();
+        for _ in 0..MAX_CONSECUTIVE_FAILURES {
+            assert_eq!(
+                quarantined_registry.invoke_extension(
+                    &ExtensionId::new("quarantined"),
+                    "run",
+                    Value::Null,
+                    &NeverCancelled,
+                ),
+                Err(InvokeError::Fault(crash_fault()))
+            );
+        }
+        let quarantined = ExtensionHostPort::extension_slot(
+            &quarantined_registry,
+            &ExtensionId::new("quarantined"),
+        )
+        .unwrap();
+        assert!(matches!(
+            quarantined.try_begin_reload(ExtensionProcessGeneration::new(3)),
+            Err(ExtensionSlotError::Quarantined)
+        ));
+    }
+
+    #[test]
+    fn failed_commit_does_not_cancel_another_slots_reload() {
+        let slot_a = Arc::new(ExtensionSlot::new(generation("a", "run", 1)));
+        let slot_b = Arc::new(ExtensionSlot::new(generation("b", "run", 1)));
+        let token_a = slot_a
+            .try_begin_reload(ExtensionProcessGeneration::new(1))
+            .unwrap();
+        let token_b = slot_b
+            .try_begin_reload(ExtensionProcessGeneration::new(1))
+            .unwrap();
+        slot_a.pause_admission(&token_a).unwrap();
+        slot_b.pause_admission(&token_b).unwrap();
+
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let cancellation = Arc::new(ObservedCancellation::new(observed_tx));
+        let waiting_slot = Arc::clone(&slot_b);
+        let waiting_cancellation = Arc::clone(&cancellation);
+        let waiter =
+            thread::spawn(move || waiting_slot.acquire_call(waiting_cancellation.as_ref()));
+        observed_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let candidate = generation("b", "run", 2);
+        let failure = match slot_b.commit_generation(token_a, candidate) {
+            Ok(_) => panic!("a token from another slot must be rejected"),
+            Err(failure) => failure,
+        };
+        let (error, recovered) = failure.into_parts();
+        assert_eq!(error, ExtensionSlotError::GenerationChanged);
+        assert_eq!(recovered.generation(), ExtensionProcessGeneration::new(2));
+        {
+            let state = slot_b.shared.state.lock().unwrap();
+            assert_eq!(state.active_calls, 0);
+            assert!(state.reload.as_ref().is_some_and(|reload| reload.paused));
+            assert_eq!(
+                state.current.generation(),
+                ExtensionProcessGeneration::new(1)
+            );
+        }
+
+        cancellation.cancel();
+        assert!(matches!(
+            waiter.join().unwrap(),
+            Err(ExtensionSlotError::Cancelled)
+        ));
+        slot_b.abort_reload(token_b);
+        slot_a.stop();
+    }
+
+    #[test]
+    fn stopped_slot_rejects_supervised_generation() {
+        let slot = ExtensionSlot::new(generation("active", "run", 1));
+        slot.stop();
+
+        let failure = match slot.supervise_generation(
+            ExtensionProcessGeneration::new(1),
+            generation("replacement", "run", 2),
+        ) {
+            Ok(_) => panic!("a stopped slot must not publish a supervised replacement"),
+            Err(failure) => failure,
+        };
+        let (error, replacement) = failure.into_parts();
+
+        assert_eq!(error, ExtensionSlotError::Stopping);
+        assert_eq!(replacement.generation(), ExtensionProcessGeneration::new(2));
+        assert!(matches!(
+            slot.acquire_call(&NeverCancelled),
+            Err(ExtensionSlotError::Stopping)
+        ));
     }
 
     #[test]

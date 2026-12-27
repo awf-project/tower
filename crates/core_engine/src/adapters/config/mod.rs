@@ -35,6 +35,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::path_identity::lexical_normalize;
+use crate::application::extension_reload::ReloadBounds;
 use crate::domain::search::{DependencyIndexLimits, DependencyRootId};
 
 use serde::Deserialize;
@@ -825,9 +826,25 @@ fn validate_extension_watch_values(raw: &toml::Value) -> Result<(), ConfigError>
 /// skipped at startup.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ReloadConfig {
+    #[serde(default)]
+    pub operation_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub initialize_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub drain_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub event_buffer_capacity: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtensionConfig {
     #[serde(default)]
     pub request_timeout_secs: Option<u64>,
+
+    #[serde(default)]
+    pub reload: Option<ReloadConfig>,
 
     #[serde(default)]
     pub linked: Vec<PathBuf>,
@@ -858,6 +875,65 @@ impl ExtensionConfig {
     pub fn request_timeout(&self) -> Option<std::time::Duration> {
         self.request_timeout_secs
             .map(std::time::Duration::from_secs)
+    }
+
+    pub fn reload_bounds(&self) -> Result<Option<ReloadBounds>, ConfigError> {
+        let Some(reload) = &self.reload else {
+            return Ok(None);
+        };
+
+        for (field, value) in [
+            (
+                "extensions.reload.operation_timeout_secs",
+                reload.operation_timeout_secs,
+            ),
+            (
+                "extensions.reload.initialize_timeout_secs",
+                reload.initialize_timeout_secs,
+            ),
+            (
+                "extensions.reload.drain_timeout_secs",
+                reload.drain_timeout_secs,
+            ),
+        ] {
+            if value == Some(0) {
+                return Err(ConfigError::InvalidExtensionReloadBound { field, value: 0 });
+            }
+        }
+        if reload.event_buffer_capacity == Some(0) {
+            return Err(ConfigError::InvalidExtensionReloadBound {
+                field: "extensions.reload.event_buffer_capacity",
+                value: 0,
+            });
+        }
+
+        let (
+            Some(operation_timeout_secs),
+            Some(initialize_timeout_secs),
+            Some(drain_timeout_secs),
+            Some(event_buffer_capacity),
+        ) = (
+            reload.operation_timeout_secs,
+            reload.initialize_timeout_secs,
+            reload.drain_timeout_secs,
+            reload.event_buffer_capacity,
+        )
+        else {
+            return Ok(None);
+        };
+        let event_buffer_capacity = std::num::NonZeroUsize::new(event_buffer_capacity).ok_or(
+            ConfigError::InvalidExtensionReloadBound {
+                field: "extensions.reload.event_buffer_capacity",
+                value: 0,
+            },
+        )?;
+
+        Ok(Some(ReloadBounds {
+            operation: std::time::Duration::from_secs(operation_timeout_secs),
+            initialize: std::time::Duration::from_secs(initialize_timeout_secs),
+            drain: std::time::Duration::from_secs(drain_timeout_secs),
+            event_buffer_capacity,
+        }))
     }
 
     pub fn lsp_diagnostics_timeout(&self) -> Result<Option<std::time::Duration>, ConfigError> {
@@ -1040,6 +1116,10 @@ pub enum ConfigError {
         request_timeout_secs: u64,
         required_margin_secs: u64,
     },
+    InvalidExtensionReloadBound {
+        field: &'static str,
+        value: u64,
+    },
     InvalidExtensionConfiguration {
         field: &'static str,
         reason: ExtensionConfigurationReason,
@@ -1128,6 +1208,9 @@ impl std::fmt::Display for ConfigError {
                 f,
                 "invalid LSP diagnostics deadline {request_timeout_secs}: requires a {required_margin_secs}-second supervision margin"
             ),
+            ConfigError::InvalidExtensionReloadBound { field, value } => {
+                write!(f, "invalid extension reload bound {field}: {value}")
+            }
             ConfigError::InvalidExtensionConfiguration { field, reason } => {
                 write!(f, "invalid extension configuration {field}: {reason:?}")
             }
@@ -2468,7 +2551,14 @@ fn timeout_parse_error(contents: &str, source: &toml::de::Error) -> Option<toml:
     let key = key.trim();
     if !matches!(
         key,
-        "request_timeout_secs" | "timeout_secs" | "default_timeout_secs" | "record_timeout_secs"
+        "request_timeout_secs"
+            | "timeout_secs"
+            | "default_timeout_secs"
+            | "record_timeout_secs"
+            | "operation_timeout_secs"
+            | "initialize_timeout_secs"
+            | "drain_timeout_secs"
+            | "event_buffer_capacity"
     ) {
         return None;
     }
@@ -2490,6 +2580,17 @@ fn timeout_parse_error(contents: &str, source: &toml::de::Error) -> Option<toml:
             format!("{table}.default_timeout_secs")
         }
         ("debug.record", "record_timeout_secs") => "debug.record.record_timeout_secs".to_string(),
+        ("extensions.reload", key)
+            if matches!(
+                key,
+                "operation_timeout_secs"
+                    | "initialize_timeout_secs"
+                    | "drain_timeout_secs"
+                    | "event_buffer_capacity"
+            ) =>
+        {
+            format!("extensions.reload.{key}")
+        }
         _ => return None,
     };
     Some(<toml::de::Error as serde::de::Error>::custom(format!(
@@ -4251,6 +4352,136 @@ path = "../library-src"
                 "extensions.request_timeout_secs",
                 value.trim_matches('"'),
             );
+        }
+    }
+
+    #[test]
+    fn reload_config_preserves_absence_and_rejects_invalid_bounds() {
+        let absent = TowerConfig::default();
+        assert!(absent.extensions.reload.is_none());
+        assert!(absent.extensions.reload_bounds().unwrap().is_none());
+
+        for (body, expected_fields) in [
+            (
+                "[extensions]\nrequest_timeout_secs = 99\n[extensions.reload]\ninitialize_timeout_secs = 2\ndrain_timeout_secs = 3\nevent_buffer_capacity = 4\n",
+                (None, Some(2), Some(3), Some(4)),
+            ),
+            (
+                "[extensions]\nrequest_timeout_secs = 99\n[extensions.reload]\noperation_timeout_secs = 1\ndrain_timeout_secs = 3\nevent_buffer_capacity = 4\n",
+                (Some(1), None, Some(3), Some(4)),
+            ),
+            (
+                "[extensions]\nrequest_timeout_secs = 99\n[extensions.reload]\noperation_timeout_secs = 1\ninitialize_timeout_secs = 2\nevent_buffer_capacity = 4\n",
+                (Some(1), Some(2), None, Some(4)),
+            ),
+            (
+                "[extensions]\nrequest_timeout_secs = 99\n[extensions.reload]\noperation_timeout_secs = 1\ninitialize_timeout_secs = 2\ndrain_timeout_secs = 3\n",
+                (Some(1), Some(2), Some(3), None),
+            ),
+        ] {
+            let config: TowerConfig = toml::from_str(body).expect("partial reload config parses");
+            let reload = config
+                .extensions
+                .reload
+                .as_ref()
+                .expect("partial reload section is preserved");
+            assert_eq!(
+                (
+                    reload.operation_timeout_secs,
+                    reload.initialize_timeout_secs,
+                    reload.drain_timeout_secs,
+                    reload.event_buffer_capacity,
+                ),
+                expected_fields,
+                "a request timeout must not fill a missing reload bound"
+            );
+            assert!(config.extensions.reload_bounds().unwrap().is_none());
+        }
+
+        let configured: TowerConfig = toml::from_str(
+            "[extensions]\nrequest_timeout_secs = 99\n[extensions.reload]\noperation_timeout_secs = 11\ninitialize_timeout_secs = 7\ndrain_timeout_secs = 5\nevent_buffer_capacity = 13\n",
+        )
+        .expect("complete reload config parses");
+        let bounds = configured
+            .extensions
+            .reload_bounds()
+            .expect("positive reload bounds are valid")
+            .expect("complete reload bounds are enabled");
+        assert_eq!(bounds.operation, std::time::Duration::from_secs(11));
+        assert_eq!(bounds.initialize, std::time::Duration::from_secs(7));
+        assert_eq!(bounds.drain, std::time::Duration::from_secs(5));
+        assert_eq!(bounds.event_buffer_capacity.get(), 13);
+
+        for (body, expected_field) in [
+            (
+                "[extensions.reload]\noperation_timeout_secs = 0\n",
+                "extensions.reload.operation_timeout_secs",
+            ),
+            (
+                "[extensions.reload]\noperation_timeout_secs = 0\ninitialize_timeout_secs = 2\ndrain_timeout_secs = 3\nevent_buffer_capacity = 4\n",
+                "extensions.reload.operation_timeout_secs",
+            ),
+            (
+                "[extensions.reload]\noperation_timeout_secs = 1\ninitialize_timeout_secs = 0\ndrain_timeout_secs = 3\nevent_buffer_capacity = 4\n",
+                "extensions.reload.initialize_timeout_secs",
+            ),
+            (
+                "[extensions.reload]\noperation_timeout_secs = 1\ninitialize_timeout_secs = 2\ndrain_timeout_secs = 0\nevent_buffer_capacity = 4\n",
+                "extensions.reload.drain_timeout_secs",
+            ),
+            (
+                "[extensions.reload]\noperation_timeout_secs = 1\ninitialize_timeout_secs = 2\ndrain_timeout_secs = 3\nevent_buffer_capacity = 0\n",
+                "extensions.reload.event_buffer_capacity",
+            ),
+        ] {
+            let config: TowerConfig = toml::from_str(body).expect("zero parses before validation");
+            let error = match config.extensions.reload_bounds() {
+                Err(error) => error,
+                Ok(_) => panic!("zero reload bound must be rejected"),
+            };
+            let rendered = error.to_string();
+            match error {
+                ConfigError::InvalidExtensionReloadBound { field, value } => {
+                    assert_eq!(field, expected_field);
+                    assert_eq!(value, 0);
+                }
+                other => panic!("expected InvalidExtensionReloadBound, got {other:?}"),
+            }
+            assert!(rendered.contains(expected_field), "{rendered}");
+            assert!(rendered.ends_with(": 0"), "{rendered}");
+        }
+
+        for (body, field, value) in [
+            (
+                "[extensions.reload]\noperation_timeout_secs = -1\ninitialize_timeout_secs = 2\ndrain_timeout_secs = 3\nevent_buffer_capacity = 4\n",
+                "extensions.reload.operation_timeout_secs",
+                "-1",
+            ),
+            (
+                "[extensions.reload]\noperation_timeout_secs = 1\ninitialize_timeout_secs = \"2\"\ndrain_timeout_secs = 3\nevent_buffer_capacity = 4\n",
+                "extensions.reload.initialize_timeout_secs",
+                "2",
+            ),
+            (
+                "[extensions.reload]\noperation_timeout_secs = 1\ninitialize_timeout_secs = 2\ndrain_timeout_secs = 3\nevent_buffer_capacity = 9223372036854775808\n",
+                "extensions.reload.event_buffer_capacity",
+                "9223372036854775808",
+            ),
+        ] {
+            assert_parse_error_names(body, field, value);
+        }
+
+        let tmp = tempdir().unwrap();
+        write_config(
+            tmp.path(),
+            "[extensions.reload]\noperation_timeout_secs = 1\ninitialize_timeout_secs = 2\ndrain_timeout_secs = 3\nevent_buffer_capacity = 4\nunexpected_reload_bound = 5\n",
+        );
+        match load(tmp.path()).expect_err("unknown reload key must be rejected") {
+            ConfigError::Parse { source, .. } => {
+                let rendered = source.to_string();
+                assert!(rendered.contains("unexpected_reload_bound"), "{rendered}");
+            }
+            other => panic!("expected ConfigError::Parse, got {other:?}"),
         }
     }
 

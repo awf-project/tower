@@ -32,7 +32,7 @@ use core_engine::ports::inbound::{
     WorkspaceEditSpan,
 };
 use extension_protocol::manifest::{Activation, CapabilitiesSection, EventsSection};
-use extension_protocol::{ExtensionManifest, ToolDecl};
+use extension_protocol::{ExtensionManifest, ReloadPolicy, ToolDecl};
 
 pub const SIMPLE_GENERIC_REGEX: &str =
     r"(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)";
@@ -212,6 +212,7 @@ pub fn lint_manifest(bin: &str, tools: Vec<ToolDecl>) -> ExtensionManifest {
                 "request_apply_edits".to_owned(),
             ],
         },
+        reload: ReloadPolicy::Unsupported,
     }
 }
 

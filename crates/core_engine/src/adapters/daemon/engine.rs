@@ -6,17 +6,19 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io::Write as _;
+use std::num::NonZeroUsize;
 use std::path::Path;
 #[cfg(feature = "testing")]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use extension_protocol::ExtensionFault;
+use sha2::{Digest, Sha256};
 
-use super::catch_up::{CatchUpError, CatchUpFailure};
+use super::catch_up::{CatchUpError, CatchUpFailure, ExtensionCatchUpCoordinator};
 use crate::adapters::SledStorageAdapter;
 use crate::adapters::agent_memory_storage::{InMemoryAgentMemoryStorage, SledAgentMemoryStorage};
 use crate::adapters::ast_index::{
@@ -39,7 +41,9 @@ use crate::adapters::daemon::lifecycle::{
 use crate::adapters::daemon::socket::WorkspaceDaemonOwner;
 use crate::adapters::daemon::wire::StartupInstrumentationSnapshot;
 use crate::adapters::daemon::{CommittedEventPublisher, ExtensionDependencyPolicy, SnapshotEntry};
+use crate::adapters::extension::discovery::ExtensionRequestTimeouts;
 use crate::adapters::extension::host_deps::ApplyEditsHostPort;
+use crate::adapters::extension::supervisor::SidecarReloadCandidateAdapter;
 use crate::adapters::extension::{
     ExtensionInitConfigMap, ExtensionSupervisor, HostDeps as ExtensionHostDeps,
     global_extensions_dir, resolve_extension_dirs,
@@ -55,14 +59,22 @@ use crate::adapters::mcp::PushEvent;
 use crate::adapters::mcp::diagnostics::{DiagnosticsReader, NoOpDiagnosticsReader};
 use crate::adapters::mcp::native_tools::EngineState;
 use crate::adapters::watcher::{NotifyWatcherAdapter, RenameCoordinator, WatcherError};
-use crate::domain::DomainError;
+#[cfg(feature = "startup-test-hooks")]
+use crate::application::extension_reload::ReloadTransitionObserver;
+use crate::application::extension_reload::{
+    ExtensionContract, PreparedReloadCandidate, ReloadActivation, ReloadCandidatePort, ReloadClock,
+    ReloadCoordinator, ReloadEventPort, ReloadFenceToken, ReloadReason, ReloadRegistration,
+    ReloadTarget, ReloadTargetPort, ReloadTargetState,
+};
 use crate::domain::extension_host::{
-    ExtensionId, ExtensionRegistry, InvokeError, RegistrationError,
+    ExtensionBuildId, ExtensionGeneration, ExtensionId, ExtensionProcessGeneration,
+    ExtensionRegistry, InvokeError, RegistrationError, WeakExtensionSlot,
 };
 use crate::domain::index::InvertedIndex;
 use crate::domain::mutation::FileMutationService;
 use crate::domain::search::DependencyIndexSnapshot;
 use crate::domain::workspace::ProjectWorkspace;
+use crate::domain::{CancellationSignal, DomainError};
 #[cfg(feature = "startup-test-hooks")]
 use crate::ports::PortError;
 use crate::ports::inbound::{
@@ -521,13 +533,636 @@ impl DependencySnapshotState {
 
 pub struct PreparedEngine {
     handle: Mutex<Option<EngineHandle>>,
+    reload_runtime: ReloadRuntime,
+}
+
+pub(crate) struct ReloadRuntime {
+    coordinator: Arc<ReloadCoordinator>,
+    state: Arc<ReloadRuntimeState>,
+}
+
+struct ReloadRuntimeState {
+    cancellation: Arc<AtomicBool>,
+    cleanup_handles: Arc<Mutex<ReloadCleanupHandles>>,
+    cleanup_changed: Arc<Condvar>,
+}
+
+#[derive(Default)]
+struct ReloadCleanupHandles {
+    stopping: bool,
+    next_request_id: u64,
+    active: HashSet<u64>,
+    terminal: Option<ReloadRuntimeTerminal>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReloadRuntimeTerminal {
+    DaemonStopping,
+}
+
+struct ReloadCleanupGuard {
+    request_id: u64,
+    cancellation: Arc<AtomicBool>,
+    cleanup_handles: Arc<Mutex<ReloadCleanupHandles>>,
+    cleanup_changed: Arc<Condvar>,
+}
+
+impl CancellationSignal for ReloadCleanupGuard {
+    fn is_cancelled(&self) -> bool {
+        self.cancellation.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for ReloadCleanupGuard {
+    fn drop(&mut self) {
+        let mut handles = self
+            .cleanup_handles
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        handles.active.remove(&self.request_id);
+        self.cleanup_changed.notify_all();
+    }
+}
+
+impl ReloadRuntimeState {
+    fn new() -> Self {
+        Self {
+            cancellation: Arc::new(AtomicBool::new(false)),
+            cleanup_handles: Arc::new(Mutex::new(ReloadCleanupHandles::default())),
+            cleanup_changed: Arc::new(Condvar::new()),
+        }
+    }
+}
+
+impl ReloadRegistration for ReloadRuntimeState {
+    fn register(&self) -> Option<Box<dyn CancellationSignal>> {
+        let mut handles = self
+            .cleanup_handles
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if handles.stopping {
+            return None;
+        }
+
+        let request_id = loop {
+            let request_id = handles.next_request_id;
+            handles.next_request_id = handles.next_request_id.wrapping_add(1);
+            if handles.active.insert(request_id) {
+                break request_id;
+            }
+        };
+        Some(Box::new(ReloadCleanupGuard {
+            request_id,
+            cancellation: Arc::clone(&self.cancellation),
+            cleanup_handles: Arc::clone(&self.cleanup_handles),
+            cleanup_changed: Arc::clone(&self.cleanup_changed),
+        }))
+    }
+}
+
+impl ReloadRuntime {
+    fn new(coordinator: Arc<ReloadCoordinator>, state: Arc<ReloadRuntimeState>) -> Self {
+        Self { coordinator, state }
+    }
+
+    pub(crate) fn cancel_and_join(&self) {
+        let mut handles = self
+            .state
+            .cleanup_handles
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !handles.stopping {
+            handles.stopping = true;
+            handles
+                .terminal
+                .get_or_insert(ReloadRuntimeTerminal::DaemonStopping);
+            self.state.cancellation.store(true, Ordering::Release);
+        }
+        let _handles = self
+            .state
+            .cleanup_changed
+            .wait_while(handles, |handles| !handles.active.is_empty())
+            .unwrap_or_else(|poison| poison.into_inner());
+    }
+}
+
+struct DaemonReloadTargets {
+    registry: Arc<RwLock<ExtensionRegistry>>,
+}
+
+impl ReloadTargetPort for DaemonReloadTargets {
+    fn inspect(&self, extension_id: &ExtensionId) -> ReloadTargetState {
+        let slot = self
+            .registry
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .extension_slot(extension_id);
+        let Some(slot) = slot else {
+            return ReloadTargetState::Unknown;
+        };
+        let generation = slot.current_generation();
+        let Some((manifest, initialized)) = generation.contract_source() else {
+            return ReloadTargetState::NotRunning;
+        };
+        let Ok(contract) = ExtensionContract::from_initialized(&manifest, &initialized) else {
+            return ReloadTargetState::NotRunning;
+        };
+        #[cfg(feature = "startup-test-hooks")]
+        let state_owned = std::env::var_os("TOWER_TEST_HELPER_CONTROL_DIR")
+            .and_then(|root| {
+                std::fs::read_to_string(std::path::PathBuf::from(root).join("state_owned")).ok()
+            })
+            .is_some_and(|contents| {
+                contents
+                    .lines()
+                    .any(|candidate| candidate.trim() == extension_id.as_str())
+            });
+        #[cfg(not(feature = "startup-test-hooks"))]
+        let state_owned = false;
+        ReloadTargetState::Running(ReloadTarget {
+            slot,
+            contract,
+            build_id: generation.build_id().clone(),
+            generation: generation.generation(),
+            state_owned,
+        })
+    }
+}
+
+#[derive(Default)]
+struct DaemonReloadCandidates {
+    adapter: RwLock<Option<Arc<dyn ReloadCandidatePort>>>,
+}
+
+impl DaemonReloadCandidates {
+    fn install(&self, adapter: Arc<dyn ReloadCandidatePort>) {
+        *self
+            .adapter
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(adapter);
+    }
+
+    fn adapter(&self) -> Option<Arc<dyn ReloadCandidatePort>> {
+        self.adapter
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+}
+
+impl ReloadCandidatePort for DaemonReloadCandidates {
+    fn prepare(
+        &self,
+        extension_id: &ExtensionId,
+        generation: ExtensionProcessGeneration,
+        initialize_deadline: Instant,
+        cancellation: &dyn crate::domain::CancellationSignal,
+    ) -> Result<Box<dyn PreparedReloadCandidate>, ReloadReason> {
+        self.adapter().ok_or(ReloadReason::NotRunning)?.prepare(
+            extension_id,
+            generation,
+            initialize_deadline,
+            cancellation,
+        )
+    }
+
+    fn retire(
+        &self,
+        generation: ExtensionGeneration,
+        cleanup_deadline: Instant,
+    ) -> Result<(), ReloadReason> {
+        self.adapter()
+            .ok_or(ReloadReason::CleanupFailed)?
+            .retire(generation, cleanup_deadline)
+    }
+}
+
+struct ReloadDeliveryState {
+    extension_id: ExtensionId,
+    candidate_generation: ExtensionProcessGeneration,
+    delivery: Arc<super::delivery::ExtensionDelivery>,
+}
+
+struct DaemonReloadEvents {
+    state: Arc<RwLock<EngineState>>,
+    publisher: Arc<CommittedEventPublisher>,
+    next_fence: AtomicU64,
+    fences: Mutex<HashMap<u64, ReloadDeliveryState>>,
+    #[cfg(feature = "startup-test-hooks")]
+    recorder: HostReloadDeliveryRecorder,
+}
+
+#[cfg(feature = "startup-test-hooks")]
+#[derive(Clone, Copy)]
+struct HostReloadDeliveryRecorder;
+
+#[cfg(feature = "startup-test-hooks")]
+impl HostReloadDeliveryRecorder {
+    fn record(
+        &self,
+        extension_id: &ExtensionId,
+        generation: ExtensionProcessGeneration,
+        milestone: &str,
+        status: &str,
+        sequence: u64,
+    ) {
+        let Some(control_dir) = std::env::var_os("TOWER_TEST_HELPER_CONTROL_DIR") else {
+            return;
+        };
+        static RECORD_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        let _guard = RECORD_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let record = serde_json::json!({
+            "milestone": milestone,
+            "extension_id": extension_id.as_str(),
+            "generation": generation.get(),
+            "status": status,
+            "sequence": sequence,
+        });
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(std::path::PathBuf::from(control_dir).join("host_reload.jsonl"))
+        {
+            let _ = writeln!(file, "{record}");
+        }
+    }
+}
+
+impl DaemonReloadEvents {
+    fn failure_reason(failure: CatchUpFailure) -> ReloadReason {
+        match failure.error {
+            CatchUpError::Overflow { .. } => ReloadReason::EventBufferOverflow,
+            CatchUpError::Cancelled { .. } => ReloadReason::DaemonStopping,
+            CatchUpError::BarrierClosed { .. } | CatchUpError::FenceMismatch { .. } => {
+                ReloadReason::ActiveGenerationChanged
+            }
+            _ => ReloadReason::CandidateCrashed,
+        }
+    }
+
+    fn wait_ack(
+        ack: super::delivery::ReloadDeliveryAck,
+        deadline: Option<Instant>,
+        cancellation: Option<&dyn crate::domain::CancellationSignal>,
+    ) -> Result<(), ReloadReason> {
+        loop {
+            if cancellation.is_some_and(|signal| signal.is_cancelled()) {
+                return Err(ReloadReason::DaemonStopping);
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(ReloadReason::CandidateCrashed);
+            }
+            match ack.recv_timeout(Duration::from_millis(10)) {
+                Ok(result) => return result.map_err(Self::failure_reason),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ReloadReason::DaemonStopping);
+                }
+            }
+        }
+    }
+}
+
+impl ReloadEventPort for DaemonReloadEvents {
+    fn begin(
+        &self,
+        extension_id: &ExtensionId,
+        generation: ExtensionProcessGeneration,
+        capacity: NonZeroUsize,
+    ) -> Result<ReloadFenceToken, ReloadReason> {
+        let candidate_generation = generation
+            .get()
+            .checked_add(1)
+            .map(ExtensionProcessGeneration::new)
+            .ok_or(ReloadReason::ActiveGenerationChanged)?;
+        let (delivery, ack) = {
+            let _commit = self.publisher.commit_lock();
+            let delivery = self
+                .publisher
+                .require_delivery(extension_id)
+                .map_err(|_| ReloadReason::NotRunning)?;
+            let cut = self
+                .publisher
+                .capture_cut()
+                .map_err(|_| ReloadReason::DaemonStopping)?;
+            let snapshot = self
+                .state
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .workspace_arc()
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .snapshot()
+                .files
+                .into_iter()
+                .map(|file| SnapshotEntry {
+                    file_id: file.id,
+                    path: file.path,
+                })
+                .collect();
+            #[cfg(feature = "startup-test-hooks")]
+            self.recorder.record(
+                extension_id,
+                candidate_generation,
+                "fence",
+                "arming",
+                cut.sequence,
+            );
+            let ack = delivery.begin_reload(candidate_generation, snapshot, cut, capacity);
+            #[cfg(feature = "startup-test-hooks")]
+            self.recorder.record(
+                extension_id,
+                candidate_generation,
+                "begin_reload_enqueued",
+                "armed",
+                cut.sequence,
+            );
+            (delivery, ack)
+        };
+        Self::wait_ack(ack, None, None)?;
+        let fence = self.next_fence.fetch_add(1, Ordering::Relaxed);
+        self.fences
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(
+                fence,
+                ReloadDeliveryState {
+                    extension_id: extension_id.clone(),
+                    candidate_generation,
+                    delivery,
+                },
+            );
+        Ok(ReloadFenceToken::new(fence))
+    }
+
+    fn catch_up(
+        &self,
+        fence: ReloadFenceToken,
+        candidate: &dyn PreparedReloadCandidate,
+        deadline: Instant,
+        cancellation: &dyn crate::domain::CancellationSignal,
+    ) -> Result<(), ReloadReason> {
+        let state = self
+            .fences
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&fence.get())
+            .map(|state| (state.candidate_generation, Arc::clone(&state.delivery)))
+            .ok_or(ReloadReason::DaemonStopping)?;
+        if state.0 != candidate.generation() {
+            return Err(ReloadReason::ActiveGenerationChanged);
+        }
+        Self::wait_ack(
+            state
+                .1
+                .catch_up_reload(candidate.generation(), candidate.routing_instance()),
+            Some(deadline),
+            Some(cancellation),
+        )
+    }
+
+    fn activate(
+        &self,
+        fence: ReloadFenceToken,
+        activation: Arc<ReloadActivation>,
+        cancellation: &dyn crate::domain::CancellationSignal,
+    ) -> Result<(), ReloadReason> {
+        let (extension_id, generation, delivery) = {
+            let state = self
+                .fences
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let state = state
+                .get(&fence.get())
+                .ok_or(ReloadReason::DaemonStopping)?;
+            (
+                state.extension_id.clone(),
+                state.candidate_generation,
+                Arc::clone(&state.delivery),
+            )
+        };
+        #[cfg(not(feature = "startup-test-hooks"))]
+        let _ = &extension_id;
+        let ack = {
+            let _commit = self.publisher.commit_lock();
+            let ack = delivery.activate_reload(Arc::clone(&activation), generation);
+            #[cfg(feature = "startup-test-hooks")]
+            self.recorder.record(
+                &extension_id,
+                generation,
+                "activate_enqueued",
+                "marker",
+                self.publisher
+                    .capture_cut()
+                    .map(|cut| cut.sequence)
+                    .unwrap_or_default(),
+            );
+            ack
+        };
+        let result = Self::wait_ack(ack, Some(activation.deadline()), Some(cancellation));
+        if result.is_ok() || activation.is_committed() {
+            self.fences
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&fence.get());
+        }
+        result
+    }
+
+    fn abort(&self, fence: ReloadFenceToken) {
+        let state = self
+            .fences
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&fence.get());
+        if let Some(state) = state {
+            let _ = Self::wait_ack(
+                state.delivery.abort_reload(state.candidate_generation),
+                None,
+                None,
+            );
+            #[cfg(feature = "startup-test-hooks")]
+            self.recorder.record(
+                &state.extension_id,
+                state.candidate_generation,
+                "buffer_removed",
+                "aborted",
+                self.publisher
+                    .capture_cut()
+                    .map(|cut| cut.sequence)
+                    .unwrap_or_default(),
+            );
+        }
+    }
+}
+
+struct SystemReloadClock;
+
+type ReloadComposition = (
+    Arc<ReloadCoordinator>,
+    Arc<ReloadRuntimeState>,
+    Arc<DaemonReloadCandidates>,
+    Arc<ExtensionCatchUpCoordinator>,
+);
+
+type SupervisorActivation = Arc<dyn Fn(WeakExtensionSlot) + Send + Sync>;
+
+impl ReloadClock for SystemReloadClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn remaining(&self, deadline: Instant) -> Duration {
+        deadline.saturating_duration_since(Instant::now())
+    }
+}
+
+#[cfg(feature = "startup-test-hooks")]
+struct HostReloadTransitionRecorder {
+    registry: Arc<RwLock<ExtensionRegistry>>,
+}
+
+#[cfg(feature = "startup-test-hooks")]
+impl HostReloadTransitionRecorder {
+    fn record(&self, extension_id: &ExtensionId, milestone: &str, status: &str) {
+        let Some(slot) = self
+            .registry
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .extension_slot(extension_id)
+        else {
+            return;
+        };
+        let generation = slot.current_generation();
+        let Some(control_dir) = std::env::var_os("TOWER_TEST_HELPER_CONTROL_DIR") else {
+            return;
+        };
+        static RECORD_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        let _guard = RECORD_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let record = serde_json::json!({
+            "milestone": milestone,
+            "extension_id": extension_id.as_str(),
+            "build_id": generation.build_id().as_str(),
+            "generation": generation.generation().get(),
+            "status": status,
+        });
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(std::path::PathBuf::from(control_dir).join("host_reload.jsonl"))
+        {
+            let _ = writeln!(file, "{record}");
+        }
+    }
+}
+
+#[cfg(feature = "startup-test-hooks")]
+impl ReloadTransitionObserver for HostReloadTransitionRecorder {
+    fn admission_paused(&self, extension_id: &ExtensionId) {
+        self.record(extension_id, "admission_pause_entered", "paused");
+    }
+
+    fn admission_restored(&self, extension_id: &ExtensionId) {
+        self.record(extension_id, "admission_resumed", "resumed");
+    }
+}
+
+fn compose_reload_coordinator(
+    config: &TowerConfig,
+    state: Arc<RwLock<EngineState>>,
+    registry: Arc<RwLock<ExtensionRegistry>>,
+    publisher: Arc<CommittedEventPublisher>,
+) -> Result<ReloadComposition, ConfigError> {
+    let runtime_state = Arc::new(ReloadRuntimeState::new());
+    let candidates = Arc::new(DaemonReloadCandidates::default());
+    let catch_up = Arc::new(ExtensionCatchUpCoordinator::new(
+        Arc::clone(&publisher),
+        Arc::new(extension_dependency_policy(config)),
+    ));
+    let coordinator = ReloadCoordinator::new(
+        Arc::new(DaemonReloadTargets {
+            registry: Arc::clone(&registry),
+        }),
+        Arc::clone(&candidates) as Arc<dyn ReloadCandidatePort>,
+        Arc::new(DaemonReloadEvents {
+            state,
+            publisher,
+            next_fence: AtomicU64::new(1),
+            fences: Mutex::new(HashMap::new()),
+            #[cfg(feature = "startup-test-hooks")]
+            recorder: HostReloadDeliveryRecorder,
+        }),
+        Arc::new(SystemReloadClock),
+        config.extensions.reload_bounds()?,
+    )
+    .with_registration(Arc::clone(&runtime_state) as Arc<dyn ReloadRegistration>);
+    #[cfg(feature = "startup-test-hooks")]
+    let coordinator =
+        coordinator.with_transition_observer(Arc::new(HostReloadTransitionRecorder { registry }));
+    Ok((Arc::new(coordinator), runtime_state, candidates, catch_up))
 }
 
 impl PreparedEngine {
     fn new(handle: EngineHandle) -> Self {
         Self {
+            reload_runtime: ReloadRuntime::new(
+                Arc::clone(&handle.reload_coordinator),
+                Arc::clone(&handle.reload_runtime_state),
+            ),
             handle: Mutex::new(Some(handle)),
         }
+    }
+
+    #[cfg(feature = "startup-test-hooks")]
+    pub(crate) fn run_shutdown_reload_test_request(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+        cancellation: &dyn CancellationSignal,
+    ) -> bool {
+        let Some(control_dir) = std::env::var_os("TOWER_TEST_HELPER_CONTROL_DIR") else {
+            return false;
+        };
+        if std::env::var_os("TOWER_TEST_RELOAD_ON_REQUEST").is_none()
+            || name != "tower_test_helper_echo"
+            || args.get("request").and_then(serde_json::Value::as_str)
+                != Some("__tower_shutdown_reload_test__")
+        {
+            return false;
+        }
+        let control_dir = std::path::PathBuf::from(control_dir);
+        let result = self.reload_runtime.coordinator.reload(
+            &crate::application::extension_reload::ReloadRequest {
+                extension_id: ExtensionId::new("test_helper"),
+            },
+            cancellation,
+        );
+        let reason = match result {
+            Err(crate::application::extension_reload::ReloadError::Cancelled) => "cancelled",
+            Err(_) => "internal",
+            Ok(ref result) if result.reason == Some(ReloadReason::DaemonStopping) => {
+                "daemon_stopping"
+            }
+            Ok(_) => "completed",
+        };
+        let record = serde_json::json!({
+            "extension": "test_helper",
+            "reason": reason,
+        });
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(control_dir.join("reload_terminal.jsonl"))
+        {
+            let _ = writeln!(file, "{record}");
+        }
+        true
     }
 
     pub fn state(&self) -> Arc<RwLock<EngineState>> {
@@ -540,6 +1175,10 @@ impl PreparedEngine {
                 .expect("prepared engine resources remain owned")
                 .state,
         )
+    }
+
+    pub fn reload_coordinator(&self) -> Arc<ReloadCoordinator> {
+        Arc::clone(&self.reload_runtime.coordinator)
     }
 
     pub fn dependency_snapshot(&self) -> Arc<DependencyIndexSnapshot> {
@@ -819,6 +1458,21 @@ impl EarlyDaemonContext {
     }
 
     pub fn release_prepared(&self) {
+        if let Some(prepared) = self.prepared_if_available() {
+            prepared.reload_runtime.cancel_and_join();
+            #[cfg(feature = "startup-test-hooks")]
+            if std::env::var_os("TOWER_TEST_RELOAD_ON_REQUEST").is_some()
+                && let Some(control_dir) = std::env::var_os("TOWER_TEST_HELPER_CONTROL_DIR")
+            {
+                let control_dir = std::path::PathBuf::from(control_dir);
+                let _ = std::fs::write(control_dir.join("prepared_release_entered"), []);
+                while control_dir.is_dir()
+                    && !control_dir.join("prepared_release_continue").is_file()
+                {
+                    std::thread::yield_now();
+                }
+            }
+        }
         self.shared
             .published
             .lock()
@@ -1138,6 +1792,14 @@ fn prepare_workspace_resources(
         state.publication = Some(Arc::clone(&publisher));
     }
     inject_extension_host(&state, &ext_registry).map_err(|_| PreparationError::Storage)?;
+    let (reload_coordinator, reload_runtime_state, reload_candidates, extension_catch_up) =
+        compose_reload_coordinator(
+            config,
+            Arc::clone(&state),
+            Arc::clone(&ext_registry),
+            Arc::clone(&publisher),
+        )
+        .map_err(|_| PreparationError::ExtensionDiscovery)?;
     let rename_coordinator = Arc::new(RenameCoordinator::default());
     let watcher = start_watcher(
         &workspace_root,
@@ -1182,6 +1844,10 @@ fn prepare_workspace_resources(
         diag_reader: Arc::new(NoOpDiagnosticsReader),
         rename_coordinator,
         agent_memory,
+        reload_coordinator,
+        reload_runtime_state,
+        reload_candidates,
+        extension_catch_up,
         _watcher: watcher,
     };
     Ok(WorkspacePreparation {
@@ -1234,6 +1900,8 @@ fn run_workspace_preparation(
     let workspace_root = resolve_workspace_root(opts);
     let state = Arc::clone(&handle.state);
     let ext_registry = Arc::clone(&handle.ext_registry);
+    let reload_candidates = Arc::clone(&handle.reload_candidates);
+    let extension_catch_up = Arc::clone(&handle.extension_catch_up);
     if cancellation.cancelled.load(Ordering::Acquire) {
         drop(handle);
         publish_preparation_failure(readiness, StartupFailureClass::Cancelled);
@@ -1264,6 +1932,8 @@ fn run_workspace_preparation(
         ext_ast_index,
         format_queue,
         agent_memory_storage,
+        &reload_candidates,
+        &extension_catch_up,
         Some(&cancellation.cancelled),
     )
     .map_err(|_| PreparationError::ExtensionDiscovery)?;
@@ -1559,15 +2229,7 @@ fn classify_runtime_fence(
             ));
         }
         Err(InvokeError::Fault(fault)) => return Err(CatchUpFailure::delivery(id.clone(), &fault)),
-        Err(InvokeError::Application(_)) => {
-            return Err(CatchUpFailure::protocol(
-                id.clone(),
-                CatchUpError::FenceMismatch {
-                    extension_id: id.clone(),
-                },
-            ));
-        }
-        Err(InvokeError::Cancelled) => {
+        Err(InvokeError::Application(_)) | Err(InvokeError::Cancelled) => {
             return Err(CatchUpFailure::protocol(
                 id.clone(),
                 CatchUpError::FenceMismatch {
@@ -1829,18 +2491,27 @@ pub(crate) struct SharedExtensionHost(pub(crate) Arc<RwLock<ExtensionRegistry>>)
 
 impl ExtensionHostPort for SharedExtensionHost {
     fn on_file_indexed(&self, id: crate::domain::FileId, path: &crate::domain::RelativePath) {
-        let guard = self.0.read().unwrap_or_else(|p| p.into_inner());
-        guard.on_file_indexed(id, path);
+        let event = {
+            let guard = self.0.read().unwrap_or_else(|p| p.into_inner());
+            guard.prepare_file_indexed(id, path)
+        };
+        event.deliver();
     }
 
     fn on_file_changed(&self, id: crate::domain::FileId, path: &crate::domain::RelativePath) {
-        let guard = self.0.read().unwrap_or_else(|p| p.into_inner());
-        guard.on_file_changed(id, path);
+        let event = {
+            let guard = self.0.read().unwrap_or_else(|p| p.into_inner());
+            guard.prepare_file_changed(id, path)
+        };
+        event.deliver();
     }
 
     fn on_file_deleted(&self, path: &crate::domain::RelativePath) {
-        let guard = self.0.read().unwrap_or_else(|p| p.into_inner());
-        guard.on_file_deleted(path);
+        let event = {
+            let guard = self.0.read().unwrap_or_else(|p| p.into_inner());
+            guard.prepare_file_deleted(path)
+        };
+        event.deliver();
     }
 
     fn declared_tools(&self) -> Vec<(crate::domain::ExtensionId, extension_protocol::ToolDecl)> {
@@ -1854,8 +2525,11 @@ impl ExtensionHostPort for SharedExtensionHost {
         params: serde_json::Value,
         cancellation: &dyn crate::domain::CancellationSignal,
     ) -> Result<serde_json::Value, crate::domain::InvokeError> {
-        let guard = self.0.read().unwrap_or_else(|p| p.into_inner());
-        guard.invoke(tool_name, params, cancellation)
+        let call = {
+            let guard = self.0.read().unwrap_or_else(|p| p.into_inner());
+            guard.prepare_invoke(tool_name)?
+        };
+        call.invoke(tool_name, params, cancellation)
     }
 
     fn invoke_extension(
@@ -1865,8 +2539,19 @@ impl ExtensionHostPort for SharedExtensionHost {
         params: serde_json::Value,
         cancellation: &dyn crate::domain::CancellationSignal,
     ) -> Result<serde_json::Value, crate::domain::InvokeError> {
+        let call = {
+            let guard = self.0.read().unwrap_or_else(|p| p.into_inner());
+            guard.prepare_invoke_extension(extension_id, tool_name)?
+        };
+        call.invoke(tool_name, params, cancellation)
+    }
+
+    fn extension_slot(
+        &self,
+        extension_id: &crate::domain::ExtensionId,
+    ) -> Option<Arc<crate::domain::extension_host::ExtensionSlot>> {
         let guard = self.0.read().unwrap_or_else(|p| p.into_inner());
-        guard.invoke_extension(extension_id, tool_name, params, cancellation)
+        guard.extension_slot(extension_id)
     }
 }
 
@@ -1882,6 +2567,10 @@ pub struct EngineHandle {
     pub rename_coordinator: Arc<RenameCoordinator>,
     /// Host-owned agent-memory storage and immutable startup mode.
     pub agent_memory: AgentMemoryRuntime,
+    reload_coordinator: Arc<ReloadCoordinator>,
+    reload_runtime_state: Arc<ReloadRuntimeState>,
+    reload_candidates: Arc<DaemonReloadCandidates>,
+    extension_catch_up: Arc<ExtensionCatchUpCoordinator>,
     /// Kept alive: dropping the watcher stops live sync.
     pub _watcher: NotifyWatcherAdapter,
 }
@@ -2081,6 +2770,8 @@ fn load_extension_registry(
     ext_ast_index: Arc<dyn AstIndexPort + Send + Sync>,
     format_queue: Arc<dyn crate::adapters::formatter::FormatQueuePort + Send + Sync>,
     agent_memory_storage: Arc<dyn AgentMemoryStoragePort>,
+    reload_candidates: &Arc<DaemonReloadCandidates>,
+    extension_catch_up: &Arc<ExtensionCatchUpCoordinator>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<mpsc::Receiver<PushEvent>, String> {
     let (push_tx, push_rx) = mpsc::channel::<PushEvent>();
@@ -2116,8 +2807,49 @@ fn load_extension_registry(
     let lint_request_timeout = tower_config
         .lint_request_timeout()
         .map_err(|error| error.to_string())?;
+    let request_timeouts = ExtensionRequestTimeouts::with_lint(
+        tower_config.extensions.request_timeout(),
+        lint_request_timeout,
+    );
+    let start_ordered =
+        |publisher: &Arc<CommittedEventPublisher>,
+         extension_id: &ExtensionId,
+         instance: Box<dyn crate::domain::extension_host::ExtensionInstance>| {
+            let _commit = publisher.commit_lock();
+            let snapshot = state
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .workspace_arc()
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .snapshot()
+                .files
+                .into_iter()
+                .map(|file| SnapshotEntry {
+                    file_id: file.id,
+                    path: file.path,
+                })
+                .collect();
+            let preparing = extension_dependency_bindings(tower_config).contains_key(extension_id);
+            let (instance, delivery) = super::delivery::OrderedExtension::spawn_with_catch_up(
+                instance,
+                Arc::clone(publisher),
+                snapshot,
+                preparing,
+                Arc::clone(extension_catch_up),
+            )
+            .map_err(|_| "extension delivery worker failed".to_owned())?;
+
+            let subscribed = publisher.subscribe(extension_id.clone(), delivery);
+            // Rejected registration joins a worker which needs the publication gate.
+            drop(_commit);
+            subscribed.map_err(|_| "duplicate or closed extension epoch".to_owned())?;
+            Ok::<_, String>(instance)
+        };
+    let mut pending = Vec::new();
+    let mut delivery_error = None;
     let mut registration_error = None;
-    crate::adapters::extension::discovery::load_extensions_with_register_cancellable_with_timeouts(
+    let sources = crate::adapters::extension::discovery::load_extensions_with_register_cancellable_with_timeouts(
         &extension_dirs,
         linked_roots_for_extension_discovery(
             ext_dir_arg.as_deref(),
@@ -2125,79 +2857,138 @@ fn load_extension_registry(
             &tower_config.extensions.linked,
         ),
         ext_deps.clone(),
-        crate::adapters::extension::discovery::ExtensionRequestTimeouts::with_lint(
-            tower_config.extensions.request_timeout(),
-            lint_request_timeout,
-        ),
+        request_timeouts,
         &tower_config.extensions.disabled,
         &init_configs,
         cancelled,
         |instance, name, _| {
-            let instance = if let Some(publisher) = &publication {
-                let _commit = publisher.commit_lock();
-                let snapshot = state
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .workspace_arc()
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .snapshot()
-                    .files
-                    .into_iter()
-                    .map(|file| SnapshotEntry {
-                        file_id: file.id,
-                        path: file.path,
-                    })
-                    .collect();
-                let id = ExtensionId::new(name);
-                let preparing = extension_dependency_bindings(tower_config).contains_key(&id);
-                match super::delivery::OrderedExtension::spawn(
+            let extension_id = ExtensionId::new(name);
+            let discovered_build_id = instance.discovered_build_id().cloned();
+            if publication.is_none() {
+                let manifest = instance.manifest().clone();
+                let build_id = discovered_build_id
+                    .unwrap_or_else(|| unavailable_extension_build_id(&manifest));
+                let generation = ExtensionGeneration::new(
                     instance,
-                    Arc::clone(publisher),
-                    snapshot,
-                    preparing,
-                ) {
-                    Ok((instance, delivery)) => {
-                        let subscribed = publisher.subscribe(id, delivery);
-                        // Subscription and snapshot are now installed. Release
-                        // the cut before registration: rejection drops and joins
-                        // the worker, which must be able to acquire this gate.
-                        drop(_commit);
-                        if subscribed.is_err() {
-                            registration_error =
-                                Some("duplicate or closed extension epoch".to_owned());
-                            return;
-                        }
-                        if ext_registry
-                            .write()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .register(instance)
-                            .is_err()
-                        {
-                            registration_error = Some("duplicate extension identity".to_owned());
-                        }
-                    }
-                    Err(_) => {
-                        registration_error = Some("extension delivery worker failed".to_owned())
-                    }
+                    build_id,
+                    ExtensionProcessGeneration::new(1),
+                );
+                if ext_registry
+                    .write()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .register_generation(generation)
+                    .is_err()
+                {
+                    registration_error = Some("duplicate extension identity".to_owned());
                 }
                 return;
-            } else {
-                instance
-            };
-            if ext_registry
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .register(instance)
-                .is_err()
-            {
-                registration_error = Some("duplicate extension identity".to_owned());
             }
+            let requires_pinning =
+                instance.manifest().reload == extension_protocol::ReloadPolicy::Stateless;
+            if requires_pinning {
+                pending.push((extension_id, instance, false, discovered_build_id));
+                return;
+            }
+            let publisher = publication.as_ref().expect("publication was checked");
+match start_ordered(publisher,&extension_id,instance) {
+Ok(instance)=>pending.push((extension_id,instance,true,discovered_build_id)),
+Err(error)=>delivery_error=Some(error),
+}
         },
     );
+    if let Some(error) = delivery_error {
+        return Err(error);
+    }
     if let Some(error) = registration_error {
         return Err(error);
     }
+    let sources = Arc::new(sources);
+    let mut generations = Vec::with_capacity(pending.len());
+    for (extension_id, mut instance, ordered, discovered_build_id) in pending {
+        let manifest = instance.manifest().clone();
+        let (instance, build_id, activation): (
+            Box<dyn crate::domain::extension_host::ExtensionInstance>,
+            _,
+            Option<SupervisorActivation>,
+        ) = if manifest.reload == extension_protocol::ReloadPolicy::Stateless {
+            instance.shutdown();
+            let (pinned_manifest, pinned) = sources
+                .reload_source(&extension_id, &workspace_root.join(".tower/reload"))
+                .map_err(|_| format!("failed to pin extension build: {}", extension_id.as_str()))?;
+            let build_id = pinned.build_id().clone();
+            let scoped_deps = crate::adapters::extension::discovery::prepare_reload_manifest_deps(
+                &ext_deps,
+                &pinned_manifest,
+            )
+            .map_err(|_| {
+                format!(
+                    "failed to prepare extension capabilities: {}",
+                    extension_id.as_str()
+                )
+            })?;
+            let init_config = init_configs.get(extension_id.as_str()).cloned();
+            let timeout = request_timeouts.for_extension(extension_id.as_str());
+            let supervisor = match pinned_manifest.activation {
+                extension_protocol::Activation::Eager => ExtensionSupervisor::new_pinned_active(
+                    pinned_manifest,
+                    scoped_deps,
+                    timeout,
+                    init_config,
+                    pinned,
+                )
+                .map_err(|_| {
+                    format!(
+                        "failed to start pinned extension: {}",
+                        extension_id.as_str()
+                    )
+                })?,
+                extension_protocol::Activation::Lazy => ExtensionSupervisor::new_pinned(
+                    pinned_manifest,
+                    scoped_deps,
+                    timeout,
+                    init_config,
+                    pinned,
+                ),
+            };
+            let activation =
+                supervisor.reload_activation(build_id.clone(), ExtensionProcessGeneration::new(1));
+            (Box::new(supervisor), build_id, Some(activation))
+        } else {
+            let build_id =
+                discovered_build_id.unwrap_or_else(|| unavailable_extension_build_id(&manifest));
+            (instance, build_id, None)
+        };
+        let instance = if ordered {
+            instance
+        } else if let Some(publisher) = &publication {
+            start_ordered(publisher, &extension_id, instance)?
+        } else {
+            instance
+        };
+        let mut generation =
+            ExtensionGeneration::new(instance, build_id, ExtensionProcessGeneration::new(1));
+        if let Some(activation) = activation {
+            generation = generation.with_activation(activation);
+        }
+        generations.push(generation);
+    }
+    {
+        let mut registry = ext_registry
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for generation in generations {
+            registry
+                .register_generation(generation)
+                .map_err(|_| "duplicate extension identity".to_owned())?;
+        }
+    }
+    reload_candidates.install(Arc::new(SidecarReloadCandidateAdapter::new(
+        sources,
+        workspace_root.join(".tower/reload"),
+        ext_deps.clone(),
+        tower_config.extensions.request_timeout(),
+        None,
+    )));
 
     register_bundled_debug_extension(
         ext_registry,
@@ -2222,6 +3013,19 @@ fn load_extension_registry(
         );
     }
     Ok(push_rx)
+}
+
+fn unavailable_extension_build_id(manifest: &ExtensionManifest) -> ExtensionBuildId {
+    let mut digest = Sha256::new();
+    digest.update(b"tower-unavailable-extension-build\0");
+    digest.update(manifest.name.as_bytes());
+    digest.update([0]);
+    digest.update(manifest.version.as_bytes());
+    for argument in &manifest.command {
+        digest.update([0]);
+        digest.update(argument.as_bytes());
+    }
+    ExtensionBuildId::from_digest(digest.finalize().into())
 }
 
 /// Explicit extension directories replace every default discovery source,
@@ -2585,6 +3389,16 @@ pub fn build_engine(
     #[cfg(not(feature = "startup-test-hooks"))]
     let prepared = prepare();
     let (state, _watcher, rename_coordinator) = prepared?;
+    let reload_runtime_state = Arc::new(ReloadRuntimeState::new());
+    let reload_coordinator = Arc::new(
+        ReloadCoordinator::unavailable()
+            .with_registration(Arc::clone(&reload_runtime_state) as Arc<dyn ReloadRegistration>),
+    );
+    let reload_candidates = Arc::new(DaemonReloadCandidates::default());
+    let extension_catch_up = Arc::new(ExtensionCatchUpCoordinator::new(
+        Arc::new(CommittedEventPublisher::new(0)),
+        Arc::new(extension_dependency_policy(&tower_config)),
+    ));
     #[cfg(feature = "startup-test-hooks")]
     if startup_test_hooks.emit_reconciliation_metrics {
         reconciliation_metrics = with_storage_rewrite_delta(
@@ -2603,6 +3417,8 @@ pub fn build_engine(
         ext_ast_index,
         format_queue,
         agent_memory.storage(),
+        &reload_candidates,
+        &extension_catch_up,
         None,
     )?;
     replay_initial_index_to_extensions(&state, &ext_registry)?;
@@ -2615,6 +3431,10 @@ pub fn build_engine(
         diag_reader,
         rename_coordinator,
         agent_memory,
+        reload_coordinator,
+        reload_runtime_state,
+        reload_candidates,
+        extension_catch_up,
         _watcher,
     })
 }
@@ -2658,7 +3478,7 @@ fn emit_reconciliation_metrics(metrics: ReconciliationMetrics) {
 mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Barrier, Mutex, mpsc};
     use std::time::Duration;
 
     use super::*;
@@ -2686,6 +3506,660 @@ mod tests {
             agent_memory_storage: None,
             agent_memory_namespace: None,
         }
+    }
+
+    #[test]
+    fn reload_runtime_cancellation_is_idempotent_and_joins_cleanup_once() {
+        use std::num::NonZeroUsize;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        use extension_protocol::manifest::{CapabilitiesSection, EventsSection};
+        use extension_protocol::{Activation, InitResult, ReloadPolicy};
+
+        use crate::application::extension_reload::ReloadTransitionObserver;
+
+        struct RuntimeInstance {
+            manifest: ExtensionManifest,
+            initialized: InitResult,
+        }
+
+        impl crate::domain::extension_host::ExtensionInstance for RuntimeInstance {
+            fn manifest(&self) -> &ExtensionManifest {
+                &self.manifest
+            }
+
+            fn initialized_contract_source(&self) -> Option<(ExtensionManifest, InitResult)> {
+                Some((self.manifest.clone(), self.initialized.clone()))
+            }
+
+            fn call_tool(
+                &mut self,
+                _name: &str,
+                _params: serde_json::Value,
+                _cancellation: &dyn CancellationSignal,
+            ) -> Result<serde_json::Value, crate::domain::extension_host::ExtensionCallError>
+            {
+                Ok(serde_json::Value::Null)
+            }
+
+            fn deliver_event(
+                &mut self,
+                _event: extension_protocol::Event,
+            ) -> Result<(), ExtensionFault> {
+                Ok(())
+            }
+
+            fn shutdown(&mut self) {}
+        }
+
+        #[derive(Default)]
+        struct CleanupEvidence {
+            cleanup: AtomicUsize,
+            reap: AtomicUsize,
+            join: AtomicUsize,
+            terminal_log: AtomicUsize,
+        }
+
+        struct RuntimeCandidate {
+            manifest: ExtensionManifest,
+            initialized: InitResult,
+            build_id: ExtensionBuildId,
+            routing: Arc<Mutex<Box<dyn crate::domain::extension_host::ExtensionInstance>>>,
+            evidence: Arc<CleanupEvidence>,
+        }
+
+        impl PreparedReloadCandidate for RuntimeCandidate {
+            fn contract_source(&self) -> (&ExtensionManifest, &InitResult) {
+                (&self.manifest, &self.initialized)
+            }
+
+            fn build_id(&self) -> &ExtensionBuildId {
+                &self.build_id
+            }
+
+            fn generation(&self) -> ExtensionProcessGeneration {
+                ExtensionProcessGeneration::new(2)
+            }
+
+            fn routing_instance(
+                &self,
+            ) -> Arc<Mutex<Box<dyn crate::domain::extension_host::ExtensionInstance>>> {
+                Arc::clone(&self.routing)
+            }
+
+            fn is_alive(&mut self) -> bool {
+                true
+            }
+
+            fn into_generation(self: Box<Self>) -> ExtensionGeneration {
+                panic!("shutdown before activation cannot consume the candidate")
+            }
+
+            fn cleanup(self: Box<Self>, _deadline: Instant) -> Result<(), ReloadReason> {
+                self.evidence.cleanup.fetch_add(1, AtomicOrdering::SeqCst);
+                self.evidence.reap.fetch_add(1, AtomicOrdering::SeqCst);
+                self.evidence.join.fetch_add(1, AtomicOrdering::SeqCst);
+                self.evidence
+                    .terminal_log
+                    .fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct RuntimeTargets {
+            slot: Arc<crate::domain::extension_host::ExtensionSlot>,
+            contract: ExtensionContract,
+            build_id: ExtensionBuildId,
+        }
+
+        impl ReloadTargetPort for RuntimeTargets {
+            fn inspect(&self, _extension_id: &ExtensionId) -> ReloadTargetState {
+                ReloadTargetState::Running(ReloadTarget {
+                    slot: Arc::clone(&self.slot),
+                    contract: self.contract.clone(),
+                    build_id: self.build_id.clone(),
+                    generation: ExtensionProcessGeneration::new(1),
+                    state_owned: false,
+                })
+            }
+        }
+
+        struct RuntimeCandidates(Mutex<Option<Box<dyn PreparedReloadCandidate>>>);
+
+        impl ReloadCandidatePort for RuntimeCandidates {
+            fn prepare(
+                &self,
+                _extension_id: &ExtensionId,
+                _generation: ExtensionProcessGeneration,
+                _initialize_deadline: Instant,
+                _cancellation: &dyn CancellationSignal,
+            ) -> Result<Box<dyn PreparedReloadCandidate>, ReloadReason> {
+                Ok(self.0.lock().unwrap().take().expect("one candidate"))
+            }
+
+            fn retire(
+                &self,
+                _generation: ExtensionGeneration,
+                _cleanup_deadline: Instant,
+            ) -> Result<(), ReloadReason> {
+                panic!("shutdown before activation cannot retire a generation")
+            }
+        }
+
+        #[derive(Default)]
+        struct RuntimeEvents {
+            aborts: AtomicUsize,
+        }
+
+        impl ReloadEventPort for RuntimeEvents {
+            fn begin(
+                &self,
+                _extension_id: &ExtensionId,
+                _generation: ExtensionProcessGeneration,
+                _capacity: NonZeroUsize,
+            ) -> Result<ReloadFenceToken, ReloadReason> {
+                Ok(ReloadFenceToken::new(1))
+            }
+
+            fn catch_up(
+                &self,
+                _fence: ReloadFenceToken,
+                _candidate: &dyn PreparedReloadCandidate,
+                _deadline: Instant,
+                _cancellation: &dyn CancellationSignal,
+            ) -> Result<(), ReloadReason> {
+                Ok(())
+            }
+
+            fn activate(
+                &self,
+                _fence: ReloadFenceToken,
+                _activation: Arc<ReloadActivation>,
+                _cancellation: &dyn CancellationSignal,
+            ) -> Result<(), ReloadReason> {
+                panic!("held active call keeps reload in drain")
+            }
+
+            fn abort(&self, _fence: ReloadFenceToken) {
+                self.aborts.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+        }
+
+        struct RuntimeClock;
+
+        impl ReloadClock for RuntimeClock {
+            fn now(&self) -> Instant {
+                Instant::now()
+            }
+
+            fn remaining(&self, deadline: Instant) -> Duration {
+                deadline.saturating_duration_since(Instant::now())
+            }
+        }
+
+        struct RuntimeObserver {
+            paused: Mutex<Option<mpsc::Sender<()>>>,
+            restored: AtomicUsize,
+        }
+
+        impl ReloadTransitionObserver for RuntimeObserver {
+            fn admission_paused(&self, _extension_id: &ExtensionId) {
+                if let Some(sender) = self.paused.lock().unwrap().take() {
+                    sender.send(()).expect("report admission pause");
+                }
+            }
+
+            fn admission_restored(&self, _extension_id: &ExtensionId) {
+                self.restored.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+        }
+
+        let manifest = ExtensionManifest {
+            name: "reloadable".to_owned(),
+            version: "1.0.0".to_owned(),
+            command: vec!["fixture".to_owned()],
+            activation: Activation::Lazy,
+            tools: Vec::new(),
+            events: EventsSection::default(),
+            capabilities: CapabilitiesSection::default(),
+            reload: ReloadPolicy::Stateless,
+        };
+        let initialized = InitResult {
+            tools: Vec::new(),
+            events: Vec::new(),
+            capabilities: Vec::new(),
+        };
+        let active_build = ExtensionBuildId::from_digest([1; 32]);
+        let candidate_build = ExtensionBuildId::from_digest([2; 32]);
+        let active_generation = ExtensionGeneration::new(
+            Box::new(RuntimeInstance {
+                manifest: manifest.clone(),
+                initialized: initialized.clone(),
+            }),
+            active_build.clone(),
+            ExtensionProcessGeneration::new(1),
+        );
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .register_generation(active_generation)
+            .expect("register active generation");
+        let slot = crate::ports::ExtensionHostPort::extension_slot(
+            &registry,
+            &ExtensionId::new("reloadable"),
+        )
+        .expect("reloadable slot");
+        let held_call = slot
+            .acquire_call(&crate::domain::NeverCancelled)
+            .expect("hold one active call across cancellation");
+        let evidence = Arc::new(CleanupEvidence::default());
+        let candidate = RuntimeCandidate {
+            manifest: manifest.clone(),
+            initialized: initialized.clone(),
+            build_id: candidate_build,
+            routing: Arc::new(Mutex::new(Box::new(RuntimeInstance {
+                manifest: manifest.clone(),
+                initialized: initialized.clone(),
+            }))),
+            evidence: Arc::clone(&evidence),
+        };
+        let events = Arc::new(RuntimeEvents::default());
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let observer = Arc::new(RuntimeObserver {
+            paused: Mutex::new(Some(paused_tx)),
+            restored: AtomicUsize::new(0),
+        });
+        let state = Arc::new(ReloadRuntimeState::new());
+        let coordinator = Arc::new(
+            ReloadCoordinator::new(
+                Arc::new(RuntimeTargets {
+                    slot: Arc::clone(&slot),
+                    contract: ExtensionContract::from_initialized(&manifest, &initialized)
+                        .expect("valid active contract"),
+                    build_id: active_build.clone(),
+                }),
+                Arc::new(RuntimeCandidates(Mutex::new(Some(Box::new(candidate))))),
+                Arc::clone(&events) as Arc<dyn ReloadEventPort>,
+                Arc::new(RuntimeClock),
+                Some(crate::application::extension_reload::ReloadBounds {
+                    operation: Duration::from_secs(5),
+                    initialize: Duration::from_secs(5),
+                    drain: Duration::from_secs(5),
+                    event_buffer_capacity: NonZeroUsize::new(8).unwrap(),
+                }),
+            )
+            .with_registration(Arc::clone(&state) as Arc<dyn ReloadRegistration>)
+            .with_transition_observer(Arc::clone(&observer) as Arc<dyn ReloadTransitionObserver>),
+        );
+        let runtime = Arc::new(ReloadRuntime::new(coordinator, Arc::clone(&state)));
+        let reload_coordinator = Arc::clone(&runtime.coordinator);
+        let reload = std::thread::spawn(move || {
+            reload_coordinator.reload(
+                &crate::application::extension_reload::ReloadRequest {
+                    extension_id: ExtensionId::new("reloadable"),
+                },
+                &crate::domain::NeverCancelled,
+            )
+        });
+        paused_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("real reload reaches paused admission");
+
+        let callers_ready = Arc::new(Barrier::new(3));
+        let (joined_tx, joined_rx) = mpsc::channel();
+        let callers = (0..2)
+            .map(|_| {
+                let runtime = Arc::clone(&runtime);
+                let callers_ready = Arc::clone(&callers_ready);
+                let joined_tx = joined_tx.clone();
+                std::thread::spawn(move || {
+                    callers_ready.wait();
+                    runtime.cancel_and_join();
+                    let terminal = runtime.state.cleanup_handles.lock().unwrap().terminal;
+                    joined_tx.send(terminal).expect("report joined cleanup");
+                })
+            })
+            .collect::<Vec<_>>();
+        drop(joined_tx);
+        callers_ready.wait();
+        let first = joined_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first cancellation caller joins cleanup");
+        let second = joined_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second cancellation caller joins the same cleanup");
+        assert_eq!(first, Some(ReloadRuntimeTerminal::DaemonStopping));
+        assert_eq!(
+            second, first,
+            "concurrent callers preserve one terminal state"
+        );
+        for caller in callers {
+            caller
+                .join()
+                .expect("concurrent cancellation caller joins the same cleanup");
+        }
+        runtime.cancel_and_join();
+        runtime.cancel_and_join();
+        assert_eq!(
+            reload.join().expect("reload request joins"),
+            Err(crate::application::extension_reload::ReloadError::Cancelled)
+        );
+        drop(held_call);
+
+        let handles = state
+            .cleanup_handles
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        assert!(handles.stopping);
+        assert!(handles.active.is_empty());
+        assert_eq!(handles.terminal, first);
+        assert!(state.cancellation.load(Ordering::Acquire));
+        drop(handles);
+        assert!(state.register().is_none(), "registration remains closed");
+        assert_eq!(events.aborts.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(observer.restored.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(evidence.cleanup.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(evidence.reap.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(evidence.join.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(evidence.terminal_log.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(slot.current_generation().build_id(), &active_build);
+        slot.acquire_call(&crate::domain::NeverCancelled)
+            .expect("original route is restored after cancellation");
+    }
+
+    #[test]
+    fn daemon_reload_events_release_committed_fence_when_activation_ack_fails() {
+        struct TestInstance(ExtensionManifest);
+
+        impl crate::domain::extension_host::ExtensionInstance for TestInstance {
+            fn manifest(&self) -> &ExtensionManifest {
+                &self.0
+            }
+
+            fn call_tool(
+                &mut self,
+                _name: &str,
+                _params: serde_json::Value,
+                _cancellation: &dyn crate::domain::CancellationSignal,
+            ) -> Result<serde_json::Value, crate::domain::extension_host::ExtensionCallError>
+            {
+                Ok(serde_json::Value::Null)
+            }
+
+            fn deliver_event(
+                &mut self,
+                _event: extension_protocol::Event,
+            ) -> Result<(), ExtensionFault> {
+                Ok(())
+            }
+
+            fn shutdown(&mut self) {}
+        }
+
+        struct TestCandidate {
+            manifest: ExtensionManifest,
+            initialized: extension_protocol::InitResult,
+            build_id: ExtensionBuildId,
+            generation: ExtensionProcessGeneration,
+            routing: Arc<Mutex<Box<dyn crate::domain::extension_host::ExtensionInstance>>>,
+            owned: Option<ExtensionGeneration>,
+        }
+
+        impl PreparedReloadCandidate for TestCandidate {
+            fn contract_source(&self) -> (&ExtensionManifest, &extension_protocol::InitResult) {
+                (&self.manifest, &self.initialized)
+            }
+
+            fn build_id(&self) -> &ExtensionBuildId {
+                &self.build_id
+            }
+
+            fn generation(&self) -> ExtensionProcessGeneration {
+                self.generation
+            }
+
+            fn routing_instance(
+                &self,
+            ) -> Arc<Mutex<Box<dyn crate::domain::extension_host::ExtensionInstance>>> {
+                Arc::clone(&self.routing)
+            }
+
+            fn is_alive(&mut self) -> bool {
+                true
+            }
+
+            fn into_generation(mut self: Box<Self>) -> ExtensionGeneration {
+                self.owned.take().expect("candidate generation")
+            }
+
+            fn cleanup(self: Box<Self>, _deadline: Instant) -> Result<(), ReloadReason> {
+                Ok(())
+            }
+        }
+
+        let manifest: ExtensionManifest = toml::from_str(
+            r#"
+name = "fence_cleanup"
+version = "0.1.0"
+command = ["unused"]
+activation = "eager"
+reload = "stateless"
+"#,
+        )
+        .unwrap();
+        let initialized = extension_protocol::InitResult {
+            tools: Vec::new(),
+            events: Vec::new(),
+            capabilities: Vec::new(),
+        };
+        let publisher = Arc::new(CommittedEventPublisher::new(1));
+        let (_ordered, delivery) = {
+            let _commit = publisher.commit_lock();
+            super::super::delivery::OrderedExtension::spawn(
+                Box::new(TestInstance(manifest.clone())),
+                Arc::clone(&publisher),
+                Vec::new(),
+                false,
+            )
+            .unwrap()
+        };
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .register_generation(ExtensionGeneration::new(
+                Box::new(TestInstance(manifest.clone())),
+                ExtensionBuildId::from_digest([1; 32]),
+                ExtensionProcessGeneration::new(1),
+            ))
+            .unwrap();
+        let slot = registry
+            .extension_slot(&ExtensionId::new("fence_cleanup"))
+            .unwrap();
+        let token = slot
+            .try_begin_reload(ExtensionProcessGeneration::new(1))
+            .unwrap();
+        slot.pause_admission(&token).unwrap();
+        let candidate_instance: Arc<
+            Mutex<Box<dyn crate::domain::extension_host::ExtensionInstance>>,
+        > = Arc::new(Mutex::new(Box::new(TestInstance(manifest.clone()))));
+        let candidate = TestCandidate {
+            manifest: manifest.clone(),
+            initialized,
+            build_id: ExtensionBuildId::from_digest([2; 32]),
+            generation: ExtensionProcessGeneration::new(2),
+            routing: candidate_instance,
+            owned: Some(ExtensionGeneration::new(
+                Box::new(TestInstance(manifest)),
+                ExtensionBuildId::from_digest([2; 32]),
+                ExtensionProcessGeneration::new(2),
+            )),
+        };
+        let activation = Arc::new(ReloadActivation::new_for_test(
+            slot,
+            token,
+            Box::new(candidate),
+            Instant::now() + Duration::from_secs(1),
+        ));
+        activation.commit().unwrap();
+        let fence = ReloadFenceToken::new(9);
+        let events = DaemonReloadEvents {
+            state: Arc::new(RwLock::new(EngineState::new(
+                ProjectWorkspace::new(),
+                InvertedIndex::new(),
+                Box::new(crate::adapters::InMemoryStorage::new()),
+                Box::new(crate::adapters::InMemoryFs::new()),
+            ))),
+            publisher,
+            next_fence: AtomicU64::new(10),
+            fences: Mutex::new(HashMap::from([(
+                fence.get(),
+                ReloadDeliveryState {
+                    extension_id: ExtensionId::new("fence_cleanup"),
+                    candidate_generation: ExtensionProcessGeneration::new(2),
+                    delivery,
+                },
+            )])),
+            #[cfg(feature = "startup-test-hooks")]
+            recorder: HostReloadDeliveryRecorder,
+        };
+
+        assert!(
+            events
+                .activate(fence, activation, &crate::domain::NeverCancelled)
+                .is_err(),
+            "the FIFO cannot acknowledge an activation that was already committed"
+        );
+        assert!(
+            events
+                .fences
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_empty(),
+            "a committed activation must release its production fence despite ack failure"
+        );
+    }
+
+    struct RegistryLockProbeExtension {
+        manifest: ExtensionManifest,
+        registry: std::sync::Weak<RwLock<ExtensionRegistry>>,
+        event_write_lock_available: Arc<Mutex<Option<bool>>>,
+    }
+
+    impl crate::domain::extension_host::ExtensionInstance for RegistryLockProbeExtension {
+        fn manifest(&self) -> &ExtensionManifest {
+            &self.manifest
+        }
+
+        fn call_tool(
+            &mut self,
+            _name: &str,
+            _params: serde_json::Value,
+            _cancellation: &dyn crate::domain::CancellationSignal,
+        ) -> Result<serde_json::Value, crate::domain::extension_host::ExtensionCallError> {
+            let registry = self.registry.upgrade().expect("registry remains alive");
+            let write_lock_available = registry.try_write().is_ok();
+            Ok(serde_json::Value::Bool(write_lock_available))
+        }
+
+        fn deliver_event(
+            &mut self,
+            _event: extension_protocol::Event,
+        ) -> Result<(), ExtensionFault> {
+            let registry = self.registry.upgrade().expect("registry remains alive");
+            *self.event_write_lock_available.lock().unwrap() = Some(registry.try_write().is_ok());
+            Ok(())
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    #[test]
+    fn shared_extension_host_releases_registry_lock_before_invocation() {
+        let registry = Arc::new(RwLock::new(ExtensionRegistry::new()));
+        let event_write_lock_available = Arc::new(Mutex::new(None));
+        let manifest = toml::from_str::<ExtensionManifest>(
+            r#"
+name = "lock_probe"
+version = "0.1.0"
+command = ["unused"]
+activation = "eager"
+
+[[tools]]
+name = "probe"
+description = "probe registry lock ownership"
+schema_json = '{}'
+"#,
+        )
+        .unwrap();
+        registry
+            .write()
+            .unwrap()
+            .register_generation(crate::domain::extension_host::ExtensionGeneration::new(
+                Box::new(RegistryLockProbeExtension {
+                    manifest,
+                    registry: Arc::downgrade(&registry),
+                    event_write_lock_available,
+                }),
+                crate::domain::extension_host::ExtensionBuildId::from_digest([7; 32]),
+                crate::domain::extension_host::ExtensionProcessGeneration::new(1),
+            ))
+            .unwrap();
+        let host = SharedExtensionHost(Arc::clone(&registry));
+
+        assert_eq!(
+            host.invoke(
+                "probe",
+                serde_json::Value::Null,
+                &crate::domain::NeverCancelled
+            ),
+            Ok(serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            host.invoke_extension(
+                &ExtensionId::new("lock_probe"),
+                "probe",
+                serde_json::Value::Null,
+                &crate::domain::NeverCancelled,
+            ),
+            Ok(serde_json::Value::Bool(true))
+        );
+    }
+
+    #[test]
+    fn shared_extension_host_releases_registry_lock_before_event_delivery() {
+        let registry = Arc::new(RwLock::new(ExtensionRegistry::new()));
+        let event_write_lock_available = Arc::new(Mutex::new(None));
+        let manifest = toml::from_str::<ExtensionManifest>(
+            r#"
+name = "event_lock_probe"
+version = "0.1.0"
+command = ["unused"]
+activation = "eager"
+
+[events]
+subscribe = ["event/fileIndexed"]
+"#,
+        )
+        .unwrap();
+        registry
+            .write()
+            .unwrap()
+            .register_generation(crate::domain::extension_host::ExtensionGeneration::new(
+                Box::new(RegistryLockProbeExtension {
+                    manifest,
+                    registry: Arc::downgrade(&registry),
+                    event_write_lock_available: Arc::clone(&event_write_lock_available),
+                }),
+                crate::domain::extension_host::ExtensionBuildId::from_digest([8; 32]),
+                crate::domain::extension_host::ExtensionProcessGeneration::new(1),
+            ))
+            .unwrap();
+        let host = SharedExtensionHost(Arc::clone(&registry));
+
+        host.on_file_indexed(
+            crate::domain::FileId::new_for_testing(1, 0),
+            &crate::domain::RelativePath::new("src/lib.rs"),
+        );
+
+        assert_eq!(*event_write_lock_available.lock().unwrap(), Some(true));
     }
 
     #[test]

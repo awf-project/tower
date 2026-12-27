@@ -70,6 +70,8 @@ pub struct ExtensionManifest {
     /// When to activate the extension.
     #[serde(default)]
     pub activation: Activation,
+    #[serde(default)]
+    pub reload: ReloadPolicy,
     /// Tools contributed to the MCP registry.
     #[serde(default)]
     pub tools: Vec<ToolDecl>,
@@ -79,6 +81,14 @@ pub struct ExtensionManifest {
     /// Host capabilities the extension requires.
     #[serde(default)]
     pub capabilities: CapabilitiesSection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReloadPolicy {
+    #[default]
+    Unsupported,
+    Stateless,
 }
 
 /// When the host should activate (spawn) an extension.
@@ -232,6 +242,37 @@ pub enum Capability {
     Notify,
 }
 
+impl Capability {
+    pub fn from_wire_name(value: &str) -> Option<Self> {
+        match value {
+            "read_file" => Some(Self::ReadFile),
+            "list_files" => Some(Self::ListFiles),
+            "index_get" => Some(Self::IndexGet),
+            "index_put" => Some(Self::IndexPut),
+            "request_format" => Some(Self::RequestFormat),
+            "request_apply_edits" => Some(Self::RequestApplyEdits),
+            "agent_memory_storage" => Some(Self::AgentMemoryStorage),
+            "log" => Some(Self::Log),
+            "notify" => Some(Self::Notify),
+            _ => None,
+        }
+    }
+
+    pub fn as_wire_name(&self) -> &'static str {
+        match self {
+            Self::ReadFile => "read_file",
+            Self::ListFiles => "list_files",
+            Self::IndexGet => "index_get",
+            Self::IndexPut => "index_put",
+            Self::RequestFormat => "request_format",
+            Self::RequestApplyEdits => "request_apply_edits",
+            Self::AgentMemoryStorage => "agent_memory_storage",
+            Self::Log => "log",
+            Self::Notify => "notify",
+        }
+    }
+}
+
 /// Named event kinds for subscription matching.
 ///
 /// Used by the domain registry (spec 22) to fan-out events to subscribed
@@ -248,9 +289,30 @@ pub enum EventKind {
     FileDeleted,
 }
 
+impl EventKind {
+    pub fn from_wire_name(value: &str) -> Option<Self> {
+        match value {
+            "event/fileIndexed" => Some(Self::FileIndexed),
+            "event/fileChanged" => Some(Self::FileChanged),
+            "event/fileDeleted" => Some(Self::FileDeleted),
+            _ => None,
+        }
+    }
+
+    pub fn as_wire_name(&self) -> &'static str {
+        match self {
+            Self::FileIndexed => "event/fileIndexed",
+            Self::FileChanged => "event/fileChanged",
+            Self::FileDeleted => "event/fileDeleted",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::{Activation, Capability, ExtensionManifest, ManifestValidationError, ToolDecl};
+    use crate::{
+        Activation, Capability, ExtensionManifest, ManifestValidationError, ReloadPolicy, ToolDecl,
+    };
 
     fn tool(name: &str, description: &str, schema_json: &str) -> ToolDecl {
         ToolDecl {
@@ -266,6 +328,7 @@ mod tests {
             version: "0.1.0".to_owned(),
             command: vec!["test_extension".to_owned()],
             activation: Activation::Lazy,
+            reload: ReloadPolicy::Unsupported,
             tools,
             events: Default::default(),
             capabilities: Default::default(),

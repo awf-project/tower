@@ -2564,6 +2564,7 @@ dependencies = [
  "extension_protocol",
  "extension_sdk",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

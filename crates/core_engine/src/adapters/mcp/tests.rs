@@ -126,7 +126,7 @@ fn make_cancellable_sidecar_registry(marker: &std::path::Path) -> ExtensionMerge
     use crate::adapters::extension::{ExtensionSupervisor, HostDeps};
     use crate::adapters::formatter::NoOpFormatQueue;
     use extension_protocol::manifest::{Activation, CapabilitiesSection, EventsSection};
-    use extension_protocol::{ExtensionManifest, ToolDecl};
+    use extension_protocol::{ExtensionManifest, ReloadPolicy, ToolDecl};
 
     let script = r#"
 read -r initialize
@@ -157,6 +157,7 @@ fi
             marker.to_string_lossy().into_owned(),
         ],
         activation: Activation::Lazy,
+        reload: ReloadPolicy::Unsupported,
         tools: vec![ToolDecl {
             name: "wait".to_owned(),
             description: "wait until cancelled".to_owned(),
@@ -253,6 +254,7 @@ pub(super) fn expected_native_tool_descriptions() -> Vec<ToolDesc> {
         ToolDesc { name: "tower_reindex".into(), description: "Force a full re-scan of the workspace: rebuild the file index and text-search index from the current filesystem state (reconciles created and deleted files). Use after external changes or if the index drifted.".into(), input_schema: json!({"type":"object","properties":{},"additionalProperties":false}) },
         ToolDesc { name: "tower_rename_path".into(), description: "Rename a workspace-relative file or directory, optionally planning semantic edits.".into(), input_schema: json!({"type":"object","properties":{"source":{"type":"string"},"destination":{"type":"string"},"dry_run":{"type":"boolean","default":false},"semantic_policy":{"type":"string","enum":["none","best_effort","required"]},"expected_versions":{"type":"object","additionalProperties":{"type":"string","pattern":"^[0-9A-Fa-f]{64}$"},"default":{}}},"required":["source","destination","semantic_policy"],"additionalProperties":false}) },
         ToolDesc { name: "tower_safe_delete_symbol".into(), description: "Safely delete a symbol after planning declaration and reference cleanup.".into(), input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative path containing the declaration."},"symbol_name":{"type":"string","description":"Name of the declaration to delete."},"kind":{"type":"string","description":"Optional declaration kind used to disambiguate the symbol."},"dry_run":{"type":"boolean","description":"When true, validate and return the plan without applying edits."}},"required":["path","symbol_name"]}) },
+        ToolDesc { name: "tower_extension_reload".into(), description: "Reload a running extension.".into(), input_schema: json!({"type":"object","properties":{"extension":{"type":"string","minLength":1}},"required":["extension"],"additionalProperties":false,"examples":[{"extension":"ast"}]}) },
     ]
 }
 

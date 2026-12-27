@@ -49,7 +49,8 @@ pub mod messages;
 
 pub use fault::{ExtensionFault, ProtocolError, TimeoutDetail};
 pub use manifest::{
-    Activation, Capability, EventKind, ExtensionManifest, ManifestValidationError, ToolDecl,
+    Activation, Capability, EventKind, ExtensionManifest, ManifestValidationError, ReloadPolicy,
+    ToolDecl,
 };
 pub use messages::{
     AgentMemoryCondition, AgentMemoryGetRequest, AgentMemoryGetResult, AgentMemoryKeyValue,

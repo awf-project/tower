@@ -20,6 +20,7 @@ use std::cell::Cell;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -31,6 +32,7 @@ use extension_protocol::{
 };
 use serde_json::Value;
 
+use super::discovery::PinnedExecutable;
 use super::host_deps::{FsAdapter, HostDeps};
 use super::path_validation::validate_capability_path;
 use crate::adapters::mcp::PushEvent;
@@ -42,6 +44,171 @@ use crate::ports::inbound::{
     PerFileEditResult, WorkspaceApplyEditsError, WorkspaceApplyEditsErrorCode,
     WorkspaceApplyEditsRequest, WorkspaceApplyEditsResult, WorkspaceEditSpan,
 };
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostCallMode {
+    Active,
+    PreActivationReadOnly,
+}
+
+impl HostCallMode {
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Active => 0,
+            Self::PreActivationReadOnly => 1,
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        if value == Self::PreActivationReadOnly.as_u8() {
+            Self::PreActivationReadOnly
+        } else {
+            Self::Active
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum SidecarSpawnError {
+    Spawn(ExtensionFault),
+    Initialize(ExtensionFault),
+    InitializeTimeout(TimeoutDetail),
+    Protocol(extension_protocol::ProtocolError),
+    Exited,
+    MutationDenied,
+}
+
+impl SidecarSpawnError {
+    fn from_initialize_fault(fault: ExtensionFault) -> Self {
+        match fault {
+            ExtensionFault::Timeout { detail } => Self::InitializeTimeout(detail),
+            fault @ ExtensionFault::Crashed { .. } => Self::Spawn(fault),
+            ExtensionFault::ProtocolError { message }
+                if message.starts_with("undecodable frame from extension:")
+                    || message.starts_with("invalid JSON-RPC")
+                    || message.starts_with("response id mismatch:")
+                    || message.starts_with("parse Initialized response:")
+                    || message.contains("must contain exactly one") =>
+            {
+                Self::Protocol(extension_protocol::ProtocolError {
+                    code: -32600,
+                    message,
+                    data: None,
+                })
+            }
+            fault => Self::Initialize(fault),
+        }
+    }
+
+    fn into_extension_fault(self) -> ExtensionFault {
+        match self {
+            Self::Spawn(fault) | Self::Initialize(fault) => fault,
+            Self::InitializeTimeout(detail) => ExtensionFault::Timeout { detail },
+            Self::Protocol(error) => ExtensionFault::ProtocolError {
+                message: error.message,
+            },
+            Self::Exited => ExtensionFault::Crashed { code: None },
+            Self::MutationDenied => ExtensionFault::ProtocolError {
+                message: "workspace mutation denied before extension activation".to_owned(),
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+pub(crate) struct PreparedSidecarControl {
+    alive: Arc<AtomicBool>,
+    host_call_mode: Arc<AtomicU8>,
+}
+
+#[derive(Default)]
+pub(crate) struct SidecarLifecycleProbe {
+    spawned_pid: Mutex<Option<u32>>,
+    cleanup_calls: std::sync::atomic::AtomicUsize,
+    reader_exits: std::sync::atomic::AtomicUsize,
+    reader_joins: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+static SIDECAR_LIFECYCLE_PROBES: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<String, std::sync::Weak<SidecarLifecycleProbe>>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn install_sidecar_lifecycle_probe(name: &str) -> Arc<SidecarLifecycleProbe> {
+    let probe = Arc::new(SidecarLifecycleProbe::default());
+    SIDECAR_LIFECYCLE_PROBES
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(name.to_owned(), Arc::downgrade(&probe));
+    probe
+}
+
+fn sidecar_lifecycle_probe(name: &str) -> Option<Arc<SidecarLifecycleProbe>> {
+    #[cfg(test)]
+    {
+        return SIDECAR_LIFECYCLE_PROBES
+            .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(name)
+            .and_then(std::sync::Weak::upgrade);
+    }
+    #[cfg(not(test))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+#[cfg(test)]
+impl SidecarLifecycleProbe {
+    pub(crate) fn spawned_pid(&self) -> Option<u32> {
+        *self
+            .spawned_pid
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(crate) fn cleanup_calls(&self) -> usize {
+        self.cleanup_calls.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn reader_exits(&self) -> usize {
+        self.reader_exits.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn reader_joins(&self) -> usize {
+        self.reader_joins.load(Ordering::Acquire)
+    }
+}
+
+struct ReaderProcessState {
+    host_call_mode: Arc<AtomicU8>,
+    mutation_denied: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    lifecycle_probe: Option<Arc<SidecarLifecycleProbe>>,
+}
+
+#[allow(dead_code)]
+impl PreparedSidecarControl {
+    pub(crate) fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn activate(&self) {
+        self.host_call_mode
+            .store(HostCallMode::Active.as_u8(), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_active(&self) -> bool {
+        HostCallMode::from_u8(self.host_call_mode.load(Ordering::Acquire)) == HostCallMode::Active
+    }
+}
 
 #[derive(Debug)]
 enum SidecarWaitError {
@@ -302,6 +469,10 @@ impl InitializeError {
 pub struct SidecarHostAdapter {
     /// Cached manifest returned by the extension at `initialize` time.
     manifest: ExtensionManifest,
+    /// Validated discovery manifest before initialize-time routing filtering.
+    source_manifest: ExtensionManifest,
+    /// Unfiltered initialization metadata used for reload contract comparison.
+    raw_init_result: InitResult,
     /// Serial request counter. Always incremented before sending.
     next_id: u64,
     /// Shared write end of child stdin — also used by the reader thread for
@@ -317,6 +488,10 @@ pub struct SidecarHostAdapter {
     request_timeout: Option<Duration>,
     /// Validated host configuration retained for operation-aware supervision.
     extension_config: Option<Value>,
+    /// Shared process liveness observed by prepared reload guards.
+    alive: Arc<AtomicBool>,
+    /// Keeps reload snapshot bytes alive through any detached reader cleanup.
+    cleanup_guard: Option<Arc<PinnedExecutable>>,
 }
 
 impl std::fmt::Debug for SidecarHostAdapter {
@@ -381,28 +556,94 @@ impl SidecarHostAdapter {
         T: Into<Option<Duration>>,
     {
         let request_timeout = request_timeout.into();
-        validate_request_timeout(request_timeout)?;
+        Self::spawn_primitive(
+            manifest,
+            deps,
+            request_timeout,
+            extension_config,
+            HostCallMode::Active,
+            None,
+            None,
+        )
+        .map(|(adapter, _)| Box::new(adapter) as Box<dyn ExtensionInstance>)
+        .map_err(SidecarSpawnError::into_extension_fault)
+    }
+
+    pub(crate) fn spawn_pre_activation(
+        manifest: ExtensionManifest,
+        deps: HostDeps,
+        request_timeout: Duration,
+        extension_config: Option<Value>,
+        pinned_executable: Arc<PinnedExecutable>,
+        cancellation: &dyn crate::domain::CancellationSignal,
+    ) -> Result<(Box<dyn ExtensionInstance>, PreparedSidecarControl), SidecarSpawnError> {
+        Self::spawn_primitive(
+            manifest,
+            deps,
+            Some(request_timeout),
+            extension_config,
+            HostCallMode::PreActivationReadOnly,
+            Some(pinned_executable),
+            Some(cancellation),
+        )
+        .map(|(adapter, control)| (Box::new(adapter) as Box<dyn ExtensionInstance>, control))
+    }
+
+    pub(crate) fn spawn_pinned(
+        manifest: ExtensionManifest,
+        deps: HostDeps,
+        request_timeout: Option<Duration>,
+        extension_config: Option<Value>,
+        pinned_executable: Arc<PinnedExecutable>,
+    ) -> Result<Box<dyn ExtensionInstance>, ExtensionFault> {
+        Self::spawn_primitive(
+            manifest,
+            deps,
+            request_timeout,
+            extension_config,
+            HostCallMode::Active,
+            Some(pinned_executable),
+            None,
+        )
+        .map(|(adapter, _)| Box::new(adapter) as Box<dyn ExtensionInstance>)
+        .map_err(SidecarSpawnError::into_extension_fault)
+    }
+
+    fn spawn_primitive(
+        manifest: ExtensionManifest,
+        deps: HostDeps,
+        request_timeout: Option<Duration>,
+        extension_config: Option<Value>,
+        host_call_mode: HostCallMode,
+        pinned_executable: Option<Arc<PinnedExecutable>>,
+        cancellation: Option<&dyn crate::domain::CancellationSignal>,
+    ) -> Result<(Self, PreparedSidecarControl), SidecarSpawnError> {
+        validate_request_timeout(request_timeout).map_err(SidecarSpawnError::Spawn)?;
         let rr_enabled = extension_config
             .as_ref()
             .and_then(|config| config.pointer("/record/backend"))
             .and_then(Value::as_str)
             == Some("rr");
         if manifest.command.is_empty() {
-            return Err(ExtensionFault::ProtocolError {
+            return Err(SidecarSpawnError::Spawn(ExtensionFault::ProtocolError {
                 message: "manifest.command is empty".to_owned(),
-            });
+            }));
         }
         let memory = Capability::AgentMemoryStorage;
         if declares_capability(&manifest, &memory)
             && !capability_allowed_for_manifest(&manifest, &memory)
         {
-            return Err(ExtensionFault::ProtocolError {
+            return Err(SidecarSpawnError::Spawn(ExtensionFault::ProtocolError {
                 message: "agent memory capability denied".to_owned(),
-            });
+            }));
         }
 
         let argv = &manifest.command;
-        let mut cmd = Command::new(&argv[0]);
+        let executable = pinned_executable
+            .as_deref()
+            .map(PinnedExecutable::path)
+            .unwrap_or_else(|| Path::new(&argv[0]));
+        let mut cmd = Command::new(executable);
         cmd.args(&argv[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -427,9 +668,24 @@ impl SidecarHostAdapter {
             cmd.env("TOWER_WORKSPACE", &ws).current_dir(&ws);
         }
 
-        let mut child = cmd.spawn().map_err(|e| ExtensionFault::ProtocolError {
-            message: format!("failed to spawn '{}': {e}", argv[0]),
+        let mut initialize_timeout = request_timeout;
+        let mut child = if pinned_executable.is_some() {
+            spawn_pinned_with_retry(|| cmd.spawn(), &mut initialize_timeout, cancellation)
+        } else {
+            cmd.spawn()
+        }
+        .map_err(|e| {
+            SidecarSpawnError::Spawn(ExtensionFault::ProtocolError {
+                message: format!("failed to spawn extension: {e}"),
+            })
         })?;
+        let lifecycle_probe = sidecar_lifecycle_probe(&manifest.name);
+        if let Some(probe) = &lifecycle_probe {
+            *probe
+                .spawned_pid
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(child.id());
+        }
 
         let stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
@@ -441,32 +697,77 @@ impl SidecarHostAdapter {
         // Perform the initialize handshake before starting the reader loop.
         // We read directly from stdout here (single-threaded, before reader starts).
         let retained_extension_config = extension_config.clone();
+        let mode = Arc::new(AtomicU8::new(host_call_mode.as_u8()));
+        let mutation_denied = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
         let (init_result, reader_thread) = match Self::do_initialize(
             &stdin,
             stdout,
             Arc::clone(&pending),
             deps,
             &manifest,
-            request_timeout,
+            initialize_timeout,
             extension_config,
+            Arc::clone(&mode),
+            Arc::clone(&mutation_denied),
+            Arc::clone(&alive),
+            cancellation,
+            lifecycle_probe.clone(),
         ) {
             Ok(initialized) => initialized,
             Err(err) => {
                 let (fault, reader_thread) = err.into_parts();
-                Self::cleanup_failed_initialize(&mut child, reader_thread);
-                return Err(fault);
+                Self::cleanup_failed_initialize(
+                    &mut child,
+                    reader_thread,
+                    &manifest.name,
+                    lifecycle_probe.as_ref(),
+                );
+                return Err(SidecarSpawnError::from_initialize_fault(fault));
             }
         };
+
+        if mutation_denied.load(Ordering::Acquire) {
+            Self::cleanup_failed_initialize(
+                &mut child,
+                Some(reader_thread),
+                &manifest.name,
+                lifecycle_probe.as_ref(),
+            );
+            return Err(SidecarSpawnError::MutationDenied);
+        }
+
+        if host_call_mode == HostCallMode::PreActivationReadOnly {
+            let exit_observation_deadline = Instant::now() + Duration::from_millis(10);
+            loop {
+                if child.try_wait().ok().flatten().is_some() {
+                    Self::cleanup_failed_initialize(
+                        &mut child,
+                        Some(reader_thread),
+                        &manifest.name,
+                        lifecycle_probe.as_ref(),
+                    );
+                    return Err(SidecarSpawnError::Exited);
+                }
+                if Instant::now() >= exit_observation_deadline {
+                    break;
+                }
+                thread::yield_now();
+            }
+        }
 
         // Reconstruct the manifest using the extension's declared tools/events/capabilities.
         // Keep internal declarations for identity-checked host dispatch. The
         // MCP presentation layer hides and rejects the reserved operation.
+        let source_manifest = manifest.clone();
+        let raw_init_result = init_result.clone();
         let public_tools = init_result.tools;
         let mut final_manifest = ExtensionManifest {
             name: manifest.name.clone(),
             version: manifest.version.clone(),
             command: manifest.command.clone(),
             activation: manifest.activation.clone(),
+            reload: manifest.reload.clone(),
             tools: public_tools,
             events: extension_protocol::manifest::EventsSection {
                 subscribe: init_result.events,
@@ -476,7 +777,7 @@ impl SidecarHostAdapter {
                     .capabilities
                     .iter()
                     .filter(|capability| manifest_grants_capability(&manifest, capability))
-                    .map(capability_to_str)
+                    .map(Capability::as_wire_name)
                     .map(str::to_owned)
                     .collect(),
             },
@@ -484,16 +785,27 @@ impl SidecarHostAdapter {
 
         super::discovery::filter_debug_tools(&mut final_manifest, rr_enabled);
 
-        Ok(Box::new(Self {
-            manifest: final_manifest,
-            next_id: 1,
-            stdin,
-            pending,
-            child,
-            reader_thread: Some(reader_thread),
-            request_timeout,
-            extension_config: retained_extension_config,
-        }))
+        let control = PreparedSidecarControl {
+            alive: Arc::clone(&alive),
+            host_call_mode: Arc::clone(&mode),
+        };
+        Ok((
+            Self {
+                manifest: final_manifest,
+                source_manifest,
+                raw_init_result,
+                next_id: 1,
+                stdin,
+                pending,
+                child,
+                reader_thread: Some(reader_thread),
+                request_timeout,
+                extension_config: retained_extension_config,
+                alive,
+                cleanup_guard: pinned_executable,
+            },
+            control,
+        ))
     }
 
     /// Perform the `initialize` handshake synchronously.
@@ -512,6 +824,11 @@ impl SidecarHostAdapter {
         manifest: &ExtensionManifest,
         request_timeout: Option<Duration>,
         extension_config: Option<Value>,
+        host_call_mode: Arc<AtomicU8>,
+        mutation_denied: Arc<AtomicBool>,
+        alive: Arc<AtomicBool>,
+        cancellation: Option<&dyn crate::domain::CancellationSignal>,
+        lifecycle_probe: Option<Arc<SidecarLifecycleProbe>>,
     ) -> Result<(InitResult, JoinHandle<()>), InitializeError> {
         // Send the initialize request (id = 0).
         let params = serde_json::to_value(InitParams {
@@ -559,13 +876,25 @@ impl SidecarHostAdapter {
                 pending_clone,
                 Arc::new(deps),
                 allowed_caps,
+                ReaderProcessState {
+                    host_call_mode,
+                    mutation_denied,
+                    alive,
+                    lifecycle_probe,
+                },
             );
         });
 
         // Wait for the Initialized response (id=0) — with timeout (spec 24 U1).
         // We do NOT have a `Child` handle here so we cannot kill on timeout during
         // initialize; instead we return `Timeout` and the caller must drop/kill.
-        let raw = match Self::wait_response_timed(&pending, request_timeout, None, "initialize") {
+        let raw = match Self::wait_response_timed(
+            &pending,
+            request_timeout,
+            None,
+            "initialize",
+            cancellation,
+        ) {
             Ok(PendingResponse::Result(raw)) => raw,
             Ok(PendingResponse::ApplicationError(error)) => {
                 return Err(InitializeError::after_reader(
@@ -624,11 +953,21 @@ impl SidecarHostAdapter {
         }
     }
 
-    fn cleanup_failed_initialize(child: &mut Child, reader_thread: Option<JoinHandle<()>>) {
-        let _ = child.kill();
-        let _ = child.wait();
+    fn cleanup_failed_initialize(
+        child: &mut Child,
+        reader_thread: Option<JoinHandle<()>>,
+        manifest_name: &str,
+        lifecycle_probe: Option<&Arc<SidecarLifecycleProbe>>,
+    ) {
+        if let Some(probe) = lifecycle_probe {
+            probe.cleanup_calls.fetch_add(1, Ordering::AcqRel);
+        }
+        let _ = terminate_child_process_tree(child, manifest_name, None);
         if let Some(handle) = reader_thread {
             let _ = handle.join();
+            if let Some(probe) = lifecycle_probe {
+                probe.reader_joins.fetch_add(1, Ordering::AcqRel);
+            }
         }
     }
 
@@ -657,6 +996,7 @@ impl SidecarHostAdapter {
             request_timeout,
             Some(&mut self.child),
             method,
+            None,
         )
     }
 
@@ -808,38 +1148,41 @@ impl SidecarHostAdapter {
         timeout: Option<Duration>,
         child: Option<&mut Child>,
         operation: &str,
+        cancellation: Option<&dyn crate::domain::CancellationSignal>,
     ) -> Result<PendingResponse, ExtensionFault> {
         let timeout = effective_request_timeout(timeout);
         let (lock, cvar) = &**pending;
-        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-
-        let (mut guard, timed_out) = if let Some(timeout) = timeout {
-            let (guard, result) = cvar
-                .wait_timeout_while(guard, timeout, |slot| slot.state.is_waiting())
-                .unwrap_or_else(|p| p.into_inner());
-            (guard, result.timed_out())
-        } else {
-            (
-                cvar.wait_while(guard, |slot| slot.state.is_waiting())
-                    .unwrap_or_else(|p| p.into_inner()),
-                false,
-            )
-        };
-
-        if timed_out {
-            guard.expected_id = None;
-            // Kill the child to reclaim its resources (spec 24 UN1).
-            if let Some(c) = child {
-                let _ = c.kill();
-                let _ = c.wait(); // reap zombie
+        let started = Instant::now();
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while guard.state.is_waiting() {
+            if cancellation.is_some_and(|signal| signal.is_cancelled()) {
+                guard.expected_id = None;
+                return Err(ExtensionFault::Crashed { code: None });
             }
-            return Err(ExtensionFault::Timeout {
-                detail: TimeoutDetail {
-                    operation: operation.to_owned(),
-                    layer: "host".to_owned(),
-                    budget_ms: timeout.map(timeout_budget_ms).unwrap_or_default(),
-                },
-            });
+            let wait_for = match timeout {
+                Some(timeout) => {
+                    let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+                        guard.expected_id = None;
+                        if let Some(c) = child {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                        return Err(ExtensionFault::Timeout {
+                            detail: TimeoutDetail {
+                                operation: operation.to_owned(),
+                                layer: "host".to_owned(),
+                                budget_ms: timeout_budget_ms(timeout),
+                            },
+                        });
+                    };
+                    remaining.min(Duration::from_millis(10))
+                }
+                None => Duration::from_millis(10),
+            };
+            let (next, _) = cvar
+                .wait_timeout_while(guard, wait_for, |slot| slot.state.is_waiting())
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
         }
 
         Self::take_pending_response(&mut guard)
@@ -847,28 +1190,62 @@ impl SidecarHostAdapter {
 
     /// Terminate the sidecar's process tree on Unix, then reap the direct child.
     fn terminate_process_tree(&mut self) {
-        #[cfg(target_os = "linux")]
-        let descendants = linux_descendant_identities(self.child.id());
-        #[cfg(target_os = "linux")]
-        terminate_linux_descendants(&descendants);
-        #[cfg(unix)]
-        let tree_result = terminate_unix_process_group(&self.child);
-        #[cfg(not(unix))]
-        let tree_result: std::io::Result<()> = Ok(());
-
-        // Reap regardless of tree-termination outcome. `kill` is retained as a
-        // direct-child fallback and is harmless when the tree operation won.
-        let _ = self.child.kill();
-        let reap_result = self.child.wait();
-        #[cfg(target_os = "linux")]
-        terminate_linux_descendants(&descendants);
-        if tree_result.is_err() || reap_result.is_err() {
-            eprintln!(
-                "[tower] extension '{}' process-tree cleanup failed",
-                self.manifest.name
-            );
-        }
+        let _ = terminate_child_process_tree(&mut self.child, &self.manifest.name, None);
     }
+
+    fn terminate_process_tree_until(&mut self, deadline: Instant) -> Result<(), ExtensionFault> {
+        terminate_child_process_tree(&mut self.child, &self.manifest.name, Some(deadline))
+    }
+}
+
+fn terminate_child_process_tree(
+    child: &mut Child,
+    manifest_name: &str,
+    deadline: Option<Instant>,
+) -> Result<(), ExtensionFault> {
+    let wait_budget = || {
+        deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_millis(250))
+            .min(Duration::from_millis(250))
+    };
+    #[cfg(target_os = "linux")]
+    let mut descendants = linux_descendant_identities(child.id());
+    #[cfg(target_os = "linux")]
+    {
+        // The group leader may exit before initialization cleanup observes it,
+        // at which point its still-running children are reparented and no
+        // longer discoverable through the PPID tree. They remain members of
+        // the process group created at spawn, so retain those identities too.
+        descendants.extend(linux_process_group_identities(child.id()));
+        descendants.sort_by_key(|identity| identity.pid);
+        descendants.dedup_by_key(|identity| identity.pid);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        terminate_linux_descendants(&descendants);
+        wait_linux_descendants_gone(&descendants, wait_budget());
+    }
+    #[cfg(unix)]
+    let tree_result = terminate_unix_process_group(child);
+    #[cfg(not(unix))]
+    let tree_result: std::io::Result<()> = Ok(());
+
+    let kill_result = child.kill();
+    let reap_result = child.wait();
+    #[cfg(target_os = "linux")]
+    {
+        terminate_linux_descendants(&descendants);
+        wait_linux_descendants_gone(&descendants, wait_budget());
+    }
+    let kill_failed = kill_result.is_err() && !matches!(child.try_wait(), Ok(Some(_)));
+    if tree_result.is_err() || kill_failed || reap_result.is_err() {
+        eprintln!("[tower] extension '{manifest_name}' process-tree cleanup failed");
+        return Err(ExtensionFault::ProtocolError {
+            message: "extension process cleanup failed".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn operation_request_timeout_for(
@@ -886,6 +1263,36 @@ fn operation_request_timeout_for(
     let rebuild = method == "deliverEvent"
         || matches!(tool, Some("semantic_reindex" | "_tower_catch_up_fence"));
     semantic_operation_timeout(request_timeout, extension_config, rebuild)
+}
+
+// A concurrent fork can briefly inherit the snapshot's writable descriptor
+// until exec closes it. ETXTBSY means the candidate never started.
+fn spawn_pinned_with_retry<T>(
+    mut spawn: impl FnMut() -> std::io::Result<T>,
+    initialize_timeout: &mut Option<Duration>,
+    cancellation: Option<&dyn crate::domain::CancellationSignal>,
+) -> std::io::Result<T> {
+    let started = Instant::now();
+    let budget = *initialize_timeout;
+    let mut result = spawn();
+    for delay_ms in [1, 2, 4, 8] {
+        let delay = Duration::from_millis(delay_ms);
+        if !matches!(&result, Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy)
+            || budget.is_some_and(|limit| limit.saturating_sub(started.elapsed()) <= delay)
+            || cancellation.is_some_and(|signal| signal.is_cancelled())
+        {
+            break;
+        }
+        thread::sleep(delay);
+        if budget.is_some_and(|limit| started.elapsed() >= limit)
+            || cancellation.is_some_and(|signal| signal.is_cancelled())
+        {
+            break;
+        }
+        result = spawn();
+        *initialize_timeout = budget.map(|limit| limit.saturating_sub(started.elapsed()));
+    }
+    result
 }
 
 fn validate_request_timeout(timeout: Option<Duration>) -> Result<(), ExtensionFault> {
@@ -908,6 +1315,10 @@ fn timeout_budget_ms(timeout: Duration) -> u64 {
 impl ExtensionInstance for SidecarHostAdapter {
     fn manifest(&self) -> &ExtensionManifest {
         &self.manifest
+    }
+
+    fn initialized_contract_source(&self) -> Option<(ExtensionManifest, InitResult)> {
+        Some((self.source_manifest.clone(), self.raw_init_result.clone()))
     }
 
     fn call_tool(
@@ -1003,68 +1414,80 @@ impl ExtensionInstance for SidecarHostAdapter {
     }
 
     fn shutdown(&mut self) {
-        // ── Step 1: send `shutdown` JSON-RPC request (best-effort). ─────────
-        // The process may have already exited — all write errors are ignored.
+        let _ = self.shutdown_until(Instant::now() + Duration::from_secs(4));
+    }
+
+    fn shutdown_until(&mut self, deadline: Instant) -> Result<(), ExtensionFault> {
+        let deadline_was_exhausted = Instant::now() >= deadline;
         let id = self.next_id;
         self.next_id += 1;
         let frame = encode_request(id, "shutdown", Value::Null);
-
         if let Ok(mut guard) = self.stdin.lock() {
             let _ = guard.write_all(frame.as_bytes());
-            // Drop the lock so the reader thread can unblock.
         }
 
-        // ── Step 2: wait up to SHUTDOWN_GRACE_MS for the child to exit. ─────
-        // We approximate a timed join: poll child.try_wait() in a loop.
-        // Once the child exits, the reader thread will exit too (EOF on stdout).
-        const SHUTDOWN_GRACE_MS: u64 = 2_000;
-        let deadline = std::time::Instant::now() + Duration::from_millis(SHUTDOWN_GRACE_MS);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => break, // Child exited cleanly.
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(50));
+        let now = Instant::now();
+        if now < deadline {
+            let graceful_deadline = now + deadline.duration_since(now) / 2;
+            while Instant::now() < graceful_deadline {
+                if self.child.try_wait().ok().flatten().is_some() {
+                    break;
                 }
-                _ => break, // Deadline elapsed or OS error — escalate.
+                thread::sleep(Duration::from_millis(10));
             }
-        }
 
-        // ── Step 3: SIGTERM — if the child is still running. ─────────────────
-        // On Unix, send SIGTERM via the platform `kill` utility (safe, no
-        // `unsafe` code needed). On non-Unix, skip straight to SIGKILL.
-        if matches!(self.child.try_wait(), Ok(None)) {
-            send_sigterm(self.child.id());
-
-            // Give SIGTERM another grace period before SIGKILL.
-            const SIGTERM_GRACE_MS: u64 = 2_000;
-            let sigterm_deadline =
-                std::time::Instant::now() + Duration::from_millis(SIGTERM_GRACE_MS);
-            loop {
-                match self.child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if std::time::Instant::now() < sigterm_deadline => {
-                        std::thread::sleep(Duration::from_millis(50));
+            if matches!(self.child.try_wait(), Ok(None)) {
+                send_sigterm(self.child.id());
+                while Instant::now() < deadline {
+                    if self.child.try_wait().ok().flatten().is_some() {
+                        break;
                     }
-                    _ => break,
+                    thread::sleep(Duration::from_millis(10));
                 }
             }
         }
 
-        // ── Step 4: SIGKILL — unconditional reap. ────────────────────────────
-        // `Child::kill()` sends SIGKILL (Unix) / TerminateProcess (Windows).
-        // If the child has already exited this is a harmless no-op.
-        self.terminate_process_tree();
-
-        // ── Step 5: join the reader thread — only now that the child is dead. ─
-        // The child has been reaped, so its stdout write-end is closed; the
-        // reader loop observes EOF and terminates, making this join guaranteed
-        // finite. Joining BEFORE the kill escalation would deadlock: a child
-        // that ignores `shutdown` keeps stdout open, the reader blocks forever
-        // in `read`, and `join()` never returns (the kill steps above are then
-        // never reached). Regression: `shutdown_reaps_extension_that_ignores_shutdown_request`.
+        let process_result = self.terminate_process_tree_until(deadline);
+        self.alive.store(false, Ordering::Release);
         if let Some(handle) = self.reader_thread.take() {
-            let _ = handle.join();
+            // After reap, EOF publication normally needs only a scheduler turn.
+            // Yield without starting a new time budget so an already-expired
+            // deadline can still perform an immediate join when cleanup is done.
+            for _ in 0..64 {
+                if handle.is_finished() {
+                    break;
+                }
+                thread::yield_now();
+            }
+            let reader_deadline = if deadline_was_exhausted {
+                Instant::now() + Duration::from_millis(10)
+            } else {
+                deadline
+            };
+            while !handle.is_finished() && Instant::now() < reader_deadline {
+                thread::sleep(
+                    reader_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(5)),
+                );
+            }
+            if !handle.is_finished() {
+                let cleanup_guard = self.cleanup_guard.take();
+                thread::spawn(move || {
+                    let _ = handle.join();
+                    drop(cleanup_guard);
+                });
+                return Err(ExtensionFault::ProtocolError {
+                    message: "extension reader cleanup deadline exceeded".to_owned(),
+                });
+            }
+            if handle.join().is_err() {
+                return Err(ExtensionFault::ProtocolError {
+                    message: "extension reader cleanup failed".to_owned(),
+                });
+            }
         }
+        process_result
     }
 }
 
@@ -1147,6 +1570,25 @@ fn linux_descendant_identities(root_pid: u32) -> Vec<LinuxProcessIdentity> {
 }
 
 #[cfg(target_os = "linux")]
+fn linux_process_group_identities(group_id: u32) -> Vec<LinuxProcessIdentity> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            if pid == group_id {
+                return None;
+            }
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            let identity = parse_linux_process_stat(pid, &stat)?;
+            (identity.process_group == group_id).then_some(identity)
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
 fn terminate_linux_descendants(descendants: &[LinuxProcessIdentity]) {
     for &identity in descendants.iter().rev() {
         if read_linux_process_identity(identity.pid) != Some(identity) {
@@ -1161,6 +1603,18 @@ fn terminate_linux_descendants(descendants: &[LinuxProcessIdentity]) {
         if read_linux_process_identity(identity.pid) == Some(identity) {
             let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_linux_descendants_gone(descendants: &[LinuxProcessIdentity], budget: Duration) {
+    let deadline = Instant::now() + budget;
+    while Instant::now() < deadline
+        && descendants
+            .iter()
+            .any(|identity| read_linux_process_identity(identity.pid) == Some(*identity))
+    {
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -1226,12 +1680,10 @@ fn reader_loop(
     pending: Arc<(Mutex<PendingSlot>, Condvar)>,
     deps: Arc<HostDeps>,
     allowed_caps: Vec<Capability>,
+    process_state: ReaderProcessState,
 ) {
     for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
-        };
+        let Ok(line) = line else { break };
         let line = line.trim().to_owned();
         if line.is_empty() {
             continue;
@@ -1303,7 +1755,15 @@ fn reader_loop(
             let call_id = envelope.get("id").cloned().unwrap_or(Value::Null);
             let params = envelope.get("params").cloned().unwrap_or(Value::Null);
 
-            let response_frame = dispatch_host_call(&method, call_id, params, &deps, &allowed_caps);
+            let response_frame = dispatch_host_call_with_mode(
+                &method,
+                call_id,
+                params,
+                &deps,
+                &allowed_caps,
+                HostCallMode::from_u8(process_state.host_call_mode.load(Ordering::Acquire)),
+                &process_state.mutation_denied,
+            );
             if let Ok(mut guard) = stdin.lock() {
                 let _ = guard.write_all(response_frame.as_bytes());
             }
@@ -1317,6 +1777,10 @@ fn reader_loop(
     if slot.expected_id.is_some() && slot.state.is_waiting() {
         slot.state = SlotState::ChildExited(None);
         cvar.notify_one();
+    }
+    process_state.alive.store(false, Ordering::Release);
+    if let Some(probe) = &process_state.lifecycle_probe {
+        probe.reader_exits.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -1335,6 +1799,35 @@ fn dispatch_host_call(
     deps: &HostDeps,
     allowed_caps: &[Capability],
 ) -> String {
+    dispatch_host_call_with_mode(
+        method,
+        call_id,
+        params,
+        deps,
+        allowed_caps,
+        HostCallMode::Active,
+        &AtomicBool::new(false),
+    )
+}
+
+fn dispatch_host_call_with_mode(
+    method: &str,
+    call_id: Value,
+    params: Value,
+    deps: &HostDeps,
+    allowed_caps: &[Capability],
+    host_call_mode: HostCallMode,
+    mutation_denied: &AtomicBool,
+) -> String {
+    if host_call_mode == HostCallMode::PreActivationReadOnly && is_mutating_host_call(method) {
+        mutation_denied.store(true, Ordering::Release);
+        return encode_response_err(
+            call_id,
+            -32603,
+            "workspace mutation denied before extension activation".to_owned(),
+        );
+    }
+
     match method {
         "agent_memory/storage/get"
         | "agent_memory/storage/scan"
@@ -1576,6 +2069,16 @@ fn dispatch_host_call(
             format!("unknown host capability method: {other}"),
         ),
     }
+}
+
+fn is_mutating_host_call(method: &str) -> bool {
+    matches!(
+        method,
+        "index/put"
+            | "workspace/requestFormat"
+            | "workspace/applyEdits"
+            | "agent_memory/storage/transact"
+    )
 }
 
 fn dispatch_agent_memory_storage(
@@ -1921,41 +2424,12 @@ fn validate_required_base_hashes(
 
 // ── Capability string helpers ─────────────────────────────────────────────────
 
-fn capability_to_str(cap: &Capability) -> &'static str {
-    match cap {
-        Capability::ReadFile => "read_file",
-        Capability::ListFiles => "list_files",
-        Capability::IndexGet => "index_get",
-        Capability::IndexPut => "index_put",
-        Capability::RequestFormat => "request_format",
-        Capability::RequestApplyEdits => "request_apply_edits",
-        Capability::AgentMemoryStorage => "agent_memory_storage",
-        Capability::Log => "log",
-        Capability::Notify => "notify",
-    }
-}
-
-fn str_to_capability(s: &str) -> Option<Capability> {
-    match s {
-        "read_file" => Some(Capability::ReadFile),
-        "list_files" => Some(Capability::ListFiles),
-        "index_get" => Some(Capability::IndexGet),
-        "index_put" => Some(Capability::IndexPut),
-        "request_format" => Some(Capability::RequestFormat),
-        "request_apply_edits" => Some(Capability::RequestApplyEdits),
-        "agent_memory_storage" => Some(Capability::AgentMemoryStorage),
-        "log" => Some(Capability::Log),
-        "notify" => Some(Capability::Notify),
-        _ => None,
-    }
-}
-
 fn allowed_capabilities_for_manifest(manifest: &ExtensionManifest) -> Vec<Capability> {
     manifest
         .capabilities
         .required
         .iter()
-        .filter_map(|s| str_to_capability(s))
+        .filter_map(|s| Capability::from_wire_name(s))
         .filter(|capability| capability_allowed_for_manifest(manifest, capability))
         .collect()
 }
@@ -1976,7 +2450,7 @@ pub(super) fn declares_capability(manifest: &ExtensionManifest, capability: &Cap
         .capabilities
         .required
         .iter()
-        .any(|name| name == capability_to_str(capability))
+        .any(|name| name == capability.as_wire_name())
 }
 
 pub(super) fn manifest_grants_capability(
@@ -2022,9 +2496,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        FormatPathError, HostDeps, SidecarHostAdapter, capability_to_str, dispatch_host_call,
-        operation_request_timeout_for, semantic_operation_timeout, str_to_capability,
-        validate_workspace_format_path,
+        FormatPathError, HostDeps, SidecarHostAdapter, dispatch_host_call,
+        operation_request_timeout_for, semantic_operation_timeout, validate_workspace_format_path,
     };
     #[cfg(target_os = "linux")]
     use super::{LinuxProcessIdentity, parse_linux_process_stat};
@@ -2040,13 +2513,63 @@ mod tests {
     use extension_protocol::{Capability, ExtensionManifest};
 
     #[test]
+    fn pinned_spawn_retries_a_busy_snapshot_within_the_initialize_budget() {
+        let mut budget = Some(std::time::Duration::from_secs(5));
+        let original = budget;
+        let mut attempts = 0;
+        let spawn = || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(std::io::ErrorKind::ExecutableFileBusy.into())
+            } else {
+                Ok(())
+            }
+        };
+        super::spawn_pinned_with_retry(spawn, &mut budget, None).unwrap();
+        assert_eq!(attempts, 2);
+        assert!(budget.unwrap() < original.unwrap());
+    }
+
+    #[test]
+    fn pinned_spawn_limits_retries_and_preserves_other_errors() {
+        use std::io::ErrorKind::{ExecutableFileBusy, PermissionDenied};
+        struct Cancelled;
+        impl crate::domain::CancellationSignal for Cancelled {
+            fn is_cancelled(&self) -> bool {
+                true
+            }
+        }
+        for (error, mut budget, cancelled, expected) in [
+            (PermissionDenied, None, false, 1),
+            (ExecutableFileBusy, None, false, 5),
+            (
+                ExecutableFileBusy,
+                Some(std::time::Duration::from_millis(1)),
+                false,
+                1,
+            ),
+            (ExecutableFileBusy, None, true, 1),
+        ] {
+            let mut attempts = 0;
+            let spawn = || {
+                attempts += 1;
+                Err::<(), _>(error.into())
+            };
+            let result =
+                super::spawn_pinned_with_retry(spawn, &mut budget, cancelled.then_some(&Cancelled));
+            assert_eq!(result.unwrap_err().kind(), error);
+            assert_eq!(attempts, expected);
+        }
+    }
+
+    #[test]
     fn agent_memory_storage_capability_uses_literal_wire_mapping_in_both_directions() {
         assert_eq!(
-            capability_to_str(&Capability::AgentMemoryStorage),
+            Capability::AgentMemoryStorage.as_wire_name(),
             "agent_memory_storage"
         );
         assert_eq!(
-            str_to_capability("agent_memory_storage"),
+            Capability::from_wire_name("agent_memory_storage"),
             Some(Capability::AgentMemoryStorage)
         );
     }
@@ -2063,6 +2586,7 @@ mod tests {
             capabilities: CapabilitiesSection {
                 required: vec!["agent_memory_storage".to_owned()],
             },
+            reload: extension_protocol::ReloadPolicy::Unsupported,
         };
 
         let result = SidecarHostAdapter::spawn(

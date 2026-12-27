@@ -625,7 +625,14 @@ impl StagedReleaseArchive {
         let sidecar_launched = temp.path().join("sidecar-launched");
         fs::create_dir_all(root.join("extensions")).unwrap();
         fs::create_dir(&runtime_dir).unwrap();
-        fs::copy(env!("CARGO_BIN_EXE_tower"), root.join("tower")).unwrap();
+        // Keep the writable descriptor in a child so concurrent tests cannot
+        // inherit it across fork and cause ETXTBSY on the first extension check.
+        let copy = Command::new("cp")
+            .arg(env!("CARGO_BIN_EXE_tower"))
+            .arg(root.join("tower"))
+            .output()
+            .expect("copy tower into staged archive");
+        assert_success(&copy, "stage tower binary");
         fs::set_permissions(root.join("tower"), fs::Permissions::from_mode(0o755)).unwrap();
 
         let selected = makefile_release_extensions();

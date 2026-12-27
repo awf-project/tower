@@ -214,6 +214,7 @@ mod tests {
                 version: "0.1.0".to_owned(),
                 command: vec![format!("{name}_extension")],
                 activation: Activation::Lazy,
+                reload: extension_protocol::ReloadPolicy::Unsupported,
                 tools,
                 events: EventsSection::default(),
                 capabilities: CapabilitiesSection::default(),

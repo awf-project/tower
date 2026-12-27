@@ -19,6 +19,8 @@ use core_engine::adapters::daemon::engine::{
 };
 use core_engine::adapters::daemon::socket::{WorkspaceDaemonOwner, socket_path};
 use core_engine::adapters::daemon::wire::{ClientRole, Handshake};
+#[cfg(feature = "startup-test-hooks")]
+use core_engine::adapters::daemon::wire::{ControlRequest, ControlResponse};
 use core_engine::adapters::daemon::{
     CapabilityDependency, CapabilityReadiness, CatchUpError, CommittedEventBatch,
     CommittedEventPublisher, CommittedFileEvent, DaemonLifecycle, ExtensionCatchUpCoordinator,
@@ -43,6 +45,8 @@ use core_engine::domain::token::Token;
 use core_engine::domain::{FileId, ProjectWorkspace, RelativePath};
 use core_engine::ports::{DocumentSyncPort, ExtensionHostPort, NoOpExtensionHost, PortError};
 use extension_protocol::{LspOutcomeCode, LspOutcomePhase, LspOutcomeStatus};
+#[cfg(feature = "startup-test-hooks")]
+use sha2::{Digest as _, Sha256};
 use tempfile::tempdir;
 
 struct ChildGuard(Child);
@@ -97,6 +101,828 @@ fn start_prepared_engine(
         .join()
         .expect("complete preparation");
     (owner, prepared)
+}
+
+#[cfg(feature = "startup-test-hooks")]
+fn wait_for_test_path(path: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for causal marker {}",
+            path.display()
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(feature = "startup-test-hooks")]
+fn reload_fixture_path_hash(path: &str) -> String {
+    Sha256::digest(path.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[cfg(feature = "startup-test-hooks")]
+#[test]
+#[ignore = "isolated helper for host-owned reload milestone environment"]
+fn reload_event_handover_process_helper() {
+    struct AdmissionProbe(Mutex<Option<mpsc::Sender<()>>>);
+
+    impl core_engine::domain::CancellationSignal for AdmissionProbe {
+        fn is_cancelled(&self) -> bool {
+            if let Some(sender) = self.0.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+            false
+        }
+    }
+
+    let control_dir = std::path::PathBuf::from(
+        std::env::var_os("TOWER_TEST_HELPER_CONTROL_DIR")
+            .expect("parent supplies isolated test control directory"),
+    );
+    let workspace = tempdir().expect("create reload workspace");
+    std::fs::write(workspace.path().join("before.rs"), "pub fn before() {}\n")
+        .expect("seed authoritative snapshot");
+    // Replacing the candidate manifest must not enqueue a workspace event behind the blocked call.
+    let packages = tempdir().unwrap();
+    let extensions = packages.path().join("test_helper");
+    std::fs::create_dir_all(&extensions).expect("create extension directory");
+    let helper_binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates directory")
+        .parent()
+        .expect("workspace root")
+        .join("target/debug/test_helper_extension");
+    assert!(
+        helper_binary.is_file(),
+        "component build must provide {}",
+        helper_binary.display()
+    );
+    let manifest = extensions.join("extension.toml");
+    write_reload_manifest(&manifest, &helper_binary, "active", "invokeTool");
+    let active = control_dir.join("active");
+    let candidate = control_dir.join("candidate");
+    let config: TowerConfig = toml::from_str(
+        "[extensions.reload]\noperation_timeout_secs = 10\ninitialize_timeout_secs = 5\ndrain_timeout_secs = 5\nevent_buffer_capacity = 32\n",
+    )
+    .expect("parse reload configuration");
+    let opts = GlobalOpts {
+        workspace_dir: Some(workspace.path().to_path_buf()),
+        extensions_dir: Some(packages.path().to_owned()),
+    };
+    let owner = WorkspaceDaemonOwner::acquire(workspace.path()).expect("own reload workspace");
+    let context =
+        Arc::new(build_early_context(&opts, config, &owner).expect("build reload daemon context"));
+    let prepared = start_workspace_preparation(context)
+        .expect("start reload preparation")
+        .join()
+        .expect("prepare reload engine");
+    let first = prepared.reload_coordinator();
+    let second = prepared.reload_coordinator();
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "every accessor and connection must share one coordinator"
+    );
+
+    let active_registry = prepared.extension_registry();
+    let first_call = std::thread::spawn(move || {
+        active_registry
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .invoke_extension(
+                &ExtensionId::new("test_helper"),
+                "echo",
+                serde_json::json!({"request":"active"}),
+                &core_engine::domain::NeverCancelled,
+            )
+    });
+    wait_for_test_path(&active.join("invoke_tool_entered"));
+    let active_pid = std::fs::read_to_string(active.join("invoke_tool_entered"))
+        .expect("active process identity marker")
+        .parse::<u32>()
+        .expect("active process id");
+    std::fs::remove_file(active.join("invoke_tool_entered")).expect("clear first dispatch marker");
+
+    write_reload_manifest(&manifest, &helper_binary, "candidate", "invokeTool");
+    let (reload_result_tx, reload_result_rx) = mpsc::channel();
+    let reload = std::thread::spawn(move || {
+        let result = first.reload(
+            &core_engine::application::extension_reload::ReloadRequest {
+                extension_id: ExtensionId::new("test_helper"),
+            },
+            &core_engine::domain::NeverCancelled,
+        );
+        let _ = reload_result_tx.send(result);
+    });
+    let host_log = control_dir.join("host_reload.jsonl");
+    let pause_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let contents = std::fs::read_to_string(&host_log).unwrap_or_default();
+        if contents.contains("\"milestone\":\"admission_pause_entered\"") {
+            break;
+        }
+        if let Ok(result) = reload_result_rx.try_recv() {
+            panic!("reload completed before admission pause: {result:?}");
+        }
+        assert!(
+            std::time::Instant::now() < pause_deadline,
+            "host never emitted admission_pause_entered: {contents}"
+        );
+        std::thread::yield_now();
+    }
+
+    let sequence_before = prepared.committed_event_sequence();
+    NativeToolRegistry::new(prepared.state())
+        .call(
+            "tower_create_file",
+            serde_json::json!({"path":"during-reload.rs","content":"pub fn during_reload() {}\n"}),
+            &core_engine::domain::NeverCancelled,
+        )
+        .expect("commit through the real mutation and publication path");
+    assert_eq!(prepared.committed_event_sequence(), sequence_before + 1);
+
+    let paused_registry = prepared.extension_registry();
+    let (observed_tx, observed_rx) = mpsc::channel();
+    let queued_call = std::thread::spawn(move || {
+        paused_registry
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .invoke_extension(
+                &ExtensionId::new("test_helper"),
+                "echo",
+                serde_json::json!({"request":"queued"}),
+                &AdmissionProbe(Mutex::new(Some(observed_tx))),
+            )
+    });
+    observed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("queued request reaches paused admission");
+    assert!(
+        !active.join("invoke_tool_entered").exists()
+            && !candidate.join("invoke_tool_entered").exists(),
+        "a request dispatched while extension admission was paused"
+    );
+
+    std::fs::write(active.join("invoke_tool_release"), []).expect("release active request");
+    assert_eq!(
+        first_call.join().expect("active request thread"),
+        Ok(serde_json::json!({"build_label":"active","completion_ordinal":1}))
+    );
+    let result = reload_result_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reload result")
+        .expect("reload operation succeeds");
+    reload.join().expect("reload thread");
+    assert_eq!(
+        result.status,
+        core_engine::application::extension_reload::ReloadStatus::Activated
+    );
+    wait_for_test_path(&candidate.join("invoke_tool_entered"));
+    let pid = read_reload_pid(&candidate, "candidate_pid");
+    assert_ne!(pid, active_pid);
+    assert_eq!(pid, read_reload_pid(&candidate, "invoke_tool_entered"));
+    std::fs::write(candidate.join("invoke_tool_release"), []).unwrap();
+    assert_eq!(
+        queued_call.join().expect("queued request thread"),
+        Ok(serde_json::json!({"build_label":"candidate","completion_ordinal":1}))
+    );
+
+    let generation = result.active_generation.unwrap().get();
+    let delivered = std::fs::read_to_string(control_dir.join("reload-evidence.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["generation"] == generation)
+        .collect::<Vec<_>>();
+    let sequence = |path: &str, kind: &str| {
+        let hash = reload_fixture_path_hash(path);
+        let matches = delivered
+            .iter()
+            .filter(|event| event["path_hash"] == hash)
+            .collect::<Vec<_>>();
+        assert_eq!(matches.len(), 1, "{path}: {delivered:?}");
+        assert_eq!(matches[0]["kind"], kind);
+        matches[0]["sequence"].as_u64().unwrap()
+    };
+    assert!(
+        sequence("before.rs", "event/fileIndexed")
+            < sequence("during-reload.rs", "event/fileChanged"),
+        "{delivered:?}"
+    );
+
+    struct Cancel(AtomicBool);
+    impl core_engine::domain::CancellationSignal for Cancel {
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+    std::fs::remove_file(candidate.join("invoke_tool_release")).unwrap();
+    std::fs::remove_file(candidate.join("invoke_tool_entered")).unwrap();
+    let registry = prepared.extension_registry();
+    let cancel = Arc::new(Cancel(AtomicBool::new(false)));
+    let signal = Arc::clone(&cancel);
+    let (tx, rx) = mpsc::channel();
+    let call = std::thread::spawn(move || {
+        let result = registry.read().unwrap().invoke_extension(
+            &ExtensionId::new("test_helper"),
+            "echo",
+            serde_json::json!({}),
+            &*signal,
+        );
+        let _ = tx.send(result);
+    });
+    assert_eq!(read_reload_pid(&candidate, "invoke_tool_entered"), pid);
+    cancel.0.store(true, Ordering::Release);
+    let outcome = rx.recv_timeout(Duration::from_secs(3));
+    if outcome.is_err() {
+        std::fs::write(candidate.join("invoke_tool_release"), []).unwrap();
+    }
+    call.join().unwrap();
+    assert_eq!(
+        outcome.expect("blocked candidate call must observe cancellation"),
+        Err(core_engine::domain::extension_host::InvokeError::Cancelled)
+    );
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "cancelled sidecar was not reaped"
+    );
+}
+
+#[cfg(feature = "startup-test-hooks")]
+#[test]
+fn reload_event_handover_arms_before_the_cut_and_switches_at_an_ordered_marker() {
+    let control = tempdir().expect("create isolated reload controls");
+    let status = Command::new(std::env::current_exe().expect("current test executable"))
+        .args([
+            "--ignored",
+            "--exact",
+            "reload_event_handover_process_helper",
+            "--nocapture",
+        ])
+        .env("TOWER_TEST_HELPER_CONTROL_DIR", control.path())
+        .env("RUST_TEST_THREADS", "1")
+        .status()
+        .expect("run isolated reload handover helper");
+    assert!(status.success(), "reload handover helper failed: {status}");
+
+    let records = std::fs::read_to_string(control.path().join("host_reload.jsonl"))
+        .expect("host-owned reload evidence");
+    let records = records
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON milestone"))
+        .collect::<Vec<_>>();
+    let milestones = records
+        .iter()
+        .filter_map(|record| record["milestone"].as_str())
+        .collect::<Vec<_>>();
+    let pause = milestones
+        .iter()
+        .position(|milestone| *milestone == "admission_pause_entered")
+        .expect("pause transition milestone");
+    let resumed = milestones
+        .iter()
+        .position(|milestone| *milestone == "admission_resumed")
+        .expect("resume transition milestone");
+    let fence = milestones
+        .iter()
+        .position(|milestone| *milestone == "fence")
+        .expect("host-owned pre-arm fence milestone");
+    let begin = milestones
+        .iter()
+        .position(|milestone| *milestone == "begin_reload_enqueued")
+        .expect("BeginReload enqueue milestone");
+    let activate = milestones
+        .iter()
+        .position(|milestone| *milestone == "activate_enqueued")
+        .expect("Activate enqueue milestone");
+    assert!(
+        fence < begin && begin < pause && pause < activate && activate < resumed,
+        "the real FIFO must arm before the cut and switch at the ordered marker: {milestones:?}"
+    );
+    let begin_sequence = records[begin]["sequence"]
+        .as_u64()
+        .expect("BeginReload records its authoritative cut");
+    let activate_sequence = records[activate]["sequence"]
+        .as_u64()
+        .expect("Activate records the publication marker");
+    assert_eq!(
+        activate_sequence,
+        begin_sequence + 1,
+        "the committed suffix must fall strictly between BeginReload and Activate"
+    );
+    for record in records.iter().filter(|record| {
+        matches!(
+            record["milestone"].as_str(),
+            Some("admission_pause_entered" | "admission_resumed")
+        )
+    }) {
+        let object = record.as_object().expect("milestone is an object");
+        assert!(object.contains_key("extension_id"));
+        assert!(object.contains_key("build_id"));
+        assert!(object.contains_key("generation"));
+        assert!(object.contains_key("status"));
+        assert!(object.keys().all(|key| matches!(
+            key.as_str(),
+            "milestone" | "extension_id" | "build_id" | "generation" | "status"
+        )));
+    }
+}
+
+#[cfg(feature = "startup-test-hooks")]
+fn write_reload_manifest(manifest: &Path, helper: &Path, scope: &str, gate: &str) {
+    let command = format!(
+        r#"[{helper:?}, "--control-id", "{scope}", "--label", "{scope}", "--gate", "{gate}"]"#
+    );
+    std::fs::write(
+        manifest,
+        format!(
+            r#"name = "test_helper"
+version = "0.1.0"
+command = {command}
+activation = "eager"
+reload = "stateless"
+
+[[tools]]
+name = "echo"
+description = "Echo params back"
+schema_json = "{{}}"
+
+[events]
+subscribe = ["event/fileIndexed", "event/fileChanged"]
+
+[capabilities]
+required = ["read_file", "index_get", "index_put", "log"]
+"#,
+        ),
+    )
+    .expect("write reloadable manifest");
+}
+
+#[cfg(feature = "startup-test-hooks")]
+fn read_reload_pid(scope: &Path, marker: &str) -> u32 {
+    let path = scope.join(marker);
+    wait_for_test_path(&path);
+    std::fs::read_to_string(path).unwrap().parse().unwrap()
+}
+
+#[cfg(feature = "startup-test-hooks")]
+mod shutdown_support {
+    use super::*;
+    pub(super) struct McpClient {
+        stream: std::os::unix::net::UnixStream,
+        reader: BufReader<std::os::unix::net::UnixStream>,
+        next_id: u64,
+    }
+
+    impl McpClient {
+        pub(super) fn connect(workspace: &Path) -> Self {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match std::os::unix::net::UnixStream::connect(socket_path(workspace)) {
+                    Ok(stream) => break stream,
+                    Err(error) => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "daemon never published its socket: {error}"
+                        );
+                        std::thread::yield_now();
+                    }
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("bound MCP reads");
+            stream
+                .write_all(Handshake::new(ClientRole::Mcp).to_line().as_bytes())
+                .expect("send MCP handshake");
+            let reader = BufReader::new(stream.try_clone().expect("clone MCP stream"));
+            let mut client = Self {
+                stream,
+                reader,
+                next_id: 1,
+            };
+            let initialized = client
+                .request(
+                    "initialize",
+                    serde_json::json!({
+                        "protocolVersion":"2024-11-05",
+                        "capabilities":{},
+                        "clientInfo":{"name":"shutdown-reload-test","version":"1"}
+                    }),
+                )
+                .expect("daemon returns initialize response");
+            assert!(initialized["result"].is_object(), "{initialized}");
+            client
+                .stream
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                .expect("send initialized notification");
+            client
+        }
+
+        fn request(
+            &mut self,
+            method: &str,
+            params: serde_json::Value,
+        ) -> Option<serde_json::Value> {
+            let id = self.next_id;
+            self.next_id += 1;
+            writeln!(
+                self.stream,
+                "{}",
+                serde_json::json!({
+                    "jsonrpc":"2.0",
+                    "id":id,
+                    "method":method,
+                    "params":params,
+                })
+            )
+            .expect("send MCP request");
+            loop {
+                let mut line = String::new();
+                match self.reader.read_line(&mut line) {
+                    Ok(0) => return None,
+                    Ok(_) => {
+                        let frame: serde_json::Value =
+                            serde_json::from_str(line.trim()).expect("valid MCP frame");
+                        if frame["id"] == id {
+                            return Some(frame);
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        return None;
+                    }
+                    Err(error) => panic!("read MCP response: {error}"),
+                }
+            }
+        }
+
+        pub(super) fn wait_for_tool(&mut self, name: &str) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let response = self
+                    .request("tools/list", serde_json::json!({}))
+                    .expect("tools/list response");
+                if response["result"]["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
+                {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "extension tool {name} was never published: {response}"
+                );
+                std::thread::yield_now();
+            }
+        }
+
+        pub(super) fn echo(mut self, request: &str) -> Option<serde_json::Value> {
+            self.request(
+                "tools/call",
+                serde_json::json!({
+                    "name":"tower_test_helper_echo",
+                    "arguments":{"request":request},
+                }),
+            )
+        }
+    }
+
+    pub(super) fn shutdown(workspace: &Path) {
+        let mut connection = std::os::unix::net::UnixStream::connect(socket_path(workspace))
+            .expect("connect public control socket");
+        connection
+            .write_all(Handshake::new(ClientRole::Control).to_line().as_bytes())
+            .expect("send control handshake");
+        writeln!(
+            connection,
+            "{}",
+            serde_json::to_string(&ControlRequest::Shutdown)
+                .expect("serialize shutdown control request")
+        )
+        .expect("send public shutdown control request");
+        let mut response = String::new();
+        BufReader::new(connection)
+            .read_line(&mut response)
+            .expect("read shutdown control response");
+        assert!(
+            matches!(
+                serde_json::from_str::<ControlResponse>(&response)
+                    .expect("parse shutdown response"),
+                ControlResponse::Ok
+            ),
+            "existing Shutdown control acknowledges teardown: {response}"
+        );
+    }
+}
+
+/// Shutdown must own the complete prepared-engine teardown.  This deliberately
+/// drives the daemon through its public control socket: `ReloadRuntime` is
+/// crate-visible only, so an integration test must not reach into it.
+#[cfg(feature = "startup-test-hooks")]
+#[test]
+#[ignore = "isolated helper for daemon shutdown during real reload"]
+fn daemon_shutdown_reload_process_helper() {
+    use shutdown_support::{McpClient, shutdown};
+    let stage = std::env::var("TOWER_TEST_SHUTDOWN_RELOAD_STAGE")
+        .expect("parent supplies shutdown reload stage");
+    assert!(matches!(stage.as_str(), "initialize" | "paused"));
+    let control = std::path::PathBuf::from(
+        std::env::var_os("TOWER_TEST_HELPER_CONTROL_DIR")
+            .expect("parent supplies isolated controls"),
+    );
+    let workspace = tempdir().expect("create daemon workspace");
+    std::fs::create_dir_all(workspace.path().join(".tower/extensions/test_helper"))
+        .expect("create extension directory");
+    std::fs::write(workspace.path().join("before.rs"), "pub fn before() {}\n")
+        .expect("seed workspace snapshot");
+    std::fs::write(
+        workspace.path().join(".tower/config.toml"),
+        "[daemon]\nidle_timeout_secs = 30\n[extensions.reload]\noperation_timeout_secs = 10\ninitialize_timeout_secs = 5\ndrain_timeout_secs = 5\nevent_buffer_capacity = 32\n",
+    )
+    .expect("write reload configuration");
+    let helper = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates directory")
+        .parent()
+        .expect("workspace root")
+        .join("target/debug/test_helper_extension");
+    assert!(
+        helper.is_file(),
+        "build helper binary first: {}",
+        helper.display()
+    );
+    let manifest = workspace
+        .path()
+        .join(".tower/extensions/test_helper/extension.toml");
+    let active = control.join("active");
+    let candidate = control.join("candidate");
+    write_reload_manifest(
+        &manifest,
+        &helper,
+        "active",
+        if stage == "paused" {
+            "invokeTool"
+        } else {
+            "none"
+        },
+    );
+    let stderr_path = control.join("daemon.stderr");
+    let stderr = std::fs::File::create(&stderr_path).expect("capture daemon stderr");
+    let mut daemon = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_tower"))
+            .args([
+                "daemon",
+                "--workspace-dir",
+                workspace.path().to_str().expect("UTF-8 workspace path"),
+                "--extensions-dir",
+                workspace
+                    .path()
+                    .join(".tower/extensions")
+                    .to_str()
+                    .expect("UTF-8 extension path"),
+            ])
+            .env("TOWER_TEST_HELPER_CONTROL_DIR", &control)
+            .env("TOWER_TEST_RELOAD_ON_REQUEST", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .expect("spawn public daemon"),
+    );
+    let mut first = McpClient::connect(workspace.path());
+    first.wait_for_tool("tower_test_helper_echo");
+    let mut second = McpClient::connect(workspace.path());
+    second.wait_for_tool("tower_test_helper_echo");
+    let mut reload_client = McpClient::connect(workspace.path());
+    reload_client.wait_for_tool("tower_test_helper_echo");
+
+    let active_pid = read_reload_pid(&active, "candidate_pid");
+    let mut active_call = None;
+    if stage == "paused" {
+        active_call = Some(std::thread::spawn(move || first.echo("active")));
+        assert_eq!(read_reload_pid(&active, "invoke_tool_entered"), active_pid);
+        std::fs::remove_file(active.join("invoke_tool_entered")).unwrap();
+        write_reload_manifest(&manifest, &helper, "candidate", "none");
+    } else {
+        write_reload_manifest(&manifest, &helper, "candidate", "initialize");
+    }
+    let reload_request =
+        std::thread::spawn(move || reload_client.echo("__tower_shutdown_reload_test__"));
+
+    if stage == "paused" {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let records =
+                std::fs::read_to_string(control.join("host_reload.jsonl")).unwrap_or_default();
+            if records.contains("\"milestone\":\"admission_pause_entered\"") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reload never paused admission: {records}"
+            );
+            std::thread::yield_now();
+        }
+    } else {
+        wait_for_test_path(&candidate.join("initialize_entered"));
+    }
+    let candidate_pid = read_reload_pid(&candidate, "candidate_pid");
+    assert_ne!(candidate_pid, active_pid);
+    if stage == "initialize" {
+        assert_eq!(
+            read_reload_pid(&candidate, "initialize_entered"),
+            candidate_pid
+        );
+    } else {
+        wait_for_test_path(&candidate.join("initialize_completed"));
+    }
+    let queued_call =
+        (stage == "paused").then(|| std::thread::spawn(move || second.echo("queued")));
+    shutdown(workspace.path());
+    wait_for_test_path(&control.join("reload_terminal.jsonl"));
+    if stage == "paused" {
+        std::fs::write(active.join("invoke_tool_release"), [])
+            .expect("release the pre-shutdown active call after cancellation is requested");
+    }
+    wait_for_test_path(&control.join("prepared_release_entered"));
+    let _ = reload_request
+        .join()
+        .expect("reload MCP request joins before prepared release");
+    if let Some(call) = active_call {
+        let _ = call
+            .join()
+            .expect("active MCP request joins during shutdown");
+    }
+    if let Some(call) = queued_call {
+        let _ = call
+            .join()
+            .expect("queued MCP waiter joins during shutdown");
+        assert!(
+            !active.join("invoke_tool_entered").exists()
+                && !candidate.join("invoke_tool_entered").exists(),
+            "queued waiter dispatched instead of being cancelled"
+        );
+    }
+    assert!(
+        !std::path::Path::new(&format!("/proc/{candidate_pid}")).exists(),
+        "candidate process {candidate_pid} was not reaped before prepared release"
+    );
+    assert!(
+        daemon.0.try_wait().expect("poll live daemon").is_none(),
+        "daemon exited before cleanup evidence was inspected"
+    );
+    assert!(
+        WorkspaceDaemonOwner::acquire(workspace.path()).is_err(),
+        "workspace ownership was released before prepared state"
+    );
+    std::fs::write(control.join("prepared_release_continue"), [])
+        .expect("allow prepared release after inspecting causal evidence");
+
+    let exit_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = daemon.0.try_wait().expect("poll daemon") {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < exit_deadline,
+            "daemon did not join MCP work and release prepared state after Shutdown"
+        );
+        std::thread::yield_now();
+    };
+    assert!(
+        status.success(),
+        "public Shutdown must complete cleanly: {status}"
+    );
+    assert!(
+        !std::path::Path::new(&format!("/proc/{candidate_pid}")).exists(),
+        "candidate process {candidate_pid} outlived daemon shutdown"
+    );
+    let records = std::fs::read_to_string(control.join("host_reload.jsonl"))
+        .expect("host reload lifecycle evidence");
+    let milestones = records
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON milestone"))
+        .filter_map(|record| record["milestone"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    let buffer_removed = milestones
+        .iter()
+        .position(|milestone| milestone == "buffer_removed")
+        .expect("candidate buffer removed during shutdown");
+    assert!(
+        !milestones
+            .iter()
+            .any(|milestone| milestone == "activate_enqueued"),
+        "shutdown must not activate the candidate: {milestones:?}"
+    );
+    if stage == "paused" {
+        let paused = milestones
+            .iter()
+            .position(|milestone| milestone == "admission_pause_entered")
+            .expect("admission pause milestone");
+        let restored = milestones
+            .iter()
+            .position(|milestone| milestone == "admission_resumed")
+            .expect("original route restoration milestone");
+        assert!(
+            paused < buffer_removed && buffer_removed < restored,
+            "{milestones:?}"
+        );
+    } else {
+        assert!(
+            !milestones
+                .iter()
+                .any(|milestone| milestone == "admission_pause_entered"),
+            "initialize-stage shutdown must happen before admission pause: {milestones:?}"
+        );
+    }
+    let terminal = std::fs::read_to_string(control.join("reload_terminal.jsonl"))
+        .expect("one terminal cleanup record");
+    let terminal = terminal.lines().collect::<Vec<_>>();
+    assert_eq!(terminal.len(), 1, "one terminal record: {terminal:?}");
+    let terminal: serde_json::Value =
+        serde_json::from_str(terminal[0]).expect("terminal record JSON");
+    assert_eq!(terminal["extension"], "test_helper");
+    assert!(matches!(
+        terminal["reason"].as_str(),
+        Some("cancelled" | "daemon_stopping")
+    ));
+    assert!(
+        terminal
+            .as_object()
+            .expect("terminal metadata object")
+            .keys()
+            .all(|key| matches!(
+                key.as_str(),
+                "extension" | "build" | "generation" | "reason" | "budget"
+            )),
+        "terminal cleanup log contains confidential/unbounded fields: {terminal}"
+    );
+    WorkspaceDaemonOwner::acquire(workspace.path())
+        .expect("workspace ownership is reacquirable only after prepared teardown");
+}
+
+#[cfg(feature = "startup-test-hooks")]
+#[test]
+fn daemon_shutdown_aborts_reload_before_engine_release() {
+    for stage in ["initialize", "paused"] {
+        let control = tempdir().expect("create isolated shutdown reload controls");
+        let status = Command::new(std::env::current_exe().expect("current test executable"))
+            .args([
+                "--ignored",
+                "--exact",
+                "daemon_shutdown_reload_process_helper",
+                "--nocapture",
+            ])
+            .env("TOWER_TEST_HELPER_CONTROL_DIR", control.path())
+            .env("TOWER_TEST_SHUTDOWN_RELOAD_STAGE", stage)
+            .env("RUST_TEST_THREADS", "1")
+            .status()
+            .expect("run isolated daemon shutdown reload helper");
+        assert!(
+            status.success(),
+            "shutdown reload stage {stage} failed: {status}"
+        );
+    }
+}
+
+#[test]
+fn prepared_engine_reuses_its_reload_coordinator_when_reload_is_unconfigured() {
+    let workspace = tempdir().expect("workspace");
+    let (_owner, prepared) = start_prepared_engine(workspace.path(), TowerConfig::default());
+
+    let first = prepared.reload_coordinator();
+    let second = prepared.reload_coordinator();
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "prepared engine construction owns one coordinator shared by all callers"
+    );
+
+    let result = first
+        .reload(
+            &core_engine::application::extension_reload::ReloadRequest {
+                extension_id: ExtensionId::new("not-configured"),
+            },
+            &core_engine::domain::NeverCancelled,
+        )
+        .expect("an absent reload configuration is a typed reload result");
+    assert_eq!(
+        result.status,
+        core_engine::application::extension_reload::ReloadStatus::Rejected
+    );
+    assert_eq!(
+        result.reason,
+        Some(core_engine::application::extension_reload::ReloadReason::UnknownExtension)
+    );
 }
 
 #[test]

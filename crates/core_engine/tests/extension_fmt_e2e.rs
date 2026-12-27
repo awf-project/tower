@@ -40,7 +40,7 @@ use core_engine::adapters::{InMemoryAstIndex, InMemoryFs, InMemoryStorage};
 use core_engine::domain::extension_host::ExtensionRegistry;
 use core_engine::ports::{ExtensionHostPort, FileSystemPort};
 use extension_protocol::manifest::{Activation, CapabilitiesSection, EventsSection};
-use extension_protocol::{Event, ExtensionManifest};
+use extension_protocol::{Event, ExtensionManifest, ReloadPolicy};
 use rmcp::model::CallToolRequestParams;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -239,6 +239,7 @@ fn fmt_manifest(bin: &str) -> ExtensionManifest {
                 "log".to_owned(),
             ],
         },
+        reload: ReloadPolicy::Unsupported,
     }
 }
 

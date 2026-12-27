@@ -2679,7 +2679,7 @@ mod watch_control_tests {
         let workspace = tempfile::tempdir().unwrap();
         let extensions = tempfile::tempdir().unwrap();
         let arguments = workspace.path().join("daemon-arguments");
-        let daemon = write_argument_capturing_daemon(&workspace, &arguments);
+        let daemon = write_argument_capturing_daemon(&workspace);
         super::register_test_daemon_exe(&daemon);
         let mut spawned = WorkspaceDaemonClient::new(
             workspace.path().to_path_buf(),
@@ -3086,16 +3086,20 @@ mod watch_control_tests {
         }
     }
 
-    fn write_argument_capturing_daemon(workspace: &tempfile::TempDir, arguments: &Path) -> PathBuf {
+    fn write_argument_capturing_daemon(workspace: &tempfile::TempDir) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
         let daemon = workspace.path().join("capture-daemon-arguments.sh");
+        // The reader treats file existence as completion, so publish only after printf closes it.
         std::fs::write(
             &daemon,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nsleep 30\n",
-                arguments.display()
-            ),
+            r#"#!/bin/sh
+set -e
+arguments="${0%/*}/daemon-arguments"
+printf '%s\n' "$@" > "$arguments.tmp"
+mv "$arguments.tmp" "$arguments"
+exec sleep 30
+"#,
         )
         .expect("write argument-capturing daemon");
         let mut permissions = std::fs::metadata(&daemon)

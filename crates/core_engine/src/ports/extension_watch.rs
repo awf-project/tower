@@ -657,6 +657,7 @@ mod tests {
             tools: Vec::new(),
             events: EventsSection::default(),
             capabilities: CapabilitiesSection::default(),
+            reload: extension_protocol::ReloadPolicy::Unsupported,
         }
     }
 

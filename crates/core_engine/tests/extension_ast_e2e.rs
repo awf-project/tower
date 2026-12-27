@@ -38,7 +38,7 @@ use std::time::Duration;
 use extension_protocol::manifest::{
     Activation, CapabilitiesSection, EventsSection, ManifestValidationError,
 };
-use extension_protocol::{Event, ExtensionManifest};
+use extension_protocol::{Event, ExtensionManifest, ReloadPolicy};
 
 use core_engine::adapters::extension::discovery::{ManifestLoadError, read_manifests_from_dir};
 use core_engine::adapters::extension::host_deps::ApplyEditsHostPort;
@@ -746,6 +746,7 @@ fn ast_manifest(bin: &str) -> ExtensionManifest {
                 "log".to_owned(),
             ],
         },
+        reload: ReloadPolicy::Unsupported,
     }
 }
 
@@ -758,6 +759,7 @@ fn hello_manifest(bin: &str) -> ExtensionManifest {
         tools: vec![],
         events: EventsSection::default(),
         capabilities: CapabilitiesSection::default(),
+        reload: ReloadPolicy::Unsupported,
     }
 }
 
