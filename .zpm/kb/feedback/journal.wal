@@ -545,3 +545,13 @@
 {"ts":1798339750,"op":"assert","clause":"trigger('reload_route_without_registry_lock','',project)"}
 {"ts":1798339750,"op":"assert","clause":"rule('reload_public_process_coverage',test,'Require reload integration coverage over two live MCP connections and real supervised children, including successful handoff, failure isolation, and cleanup.',high,'implement')"}
 {"ts":1798339750,"op":"assert","clause":"trigger('reload_public_process_coverage','',project)"}
+{"ts":1798501527,"op":"assert","clause":"rule('workspace_event_replay_uses_committed_cursor',pitfall,'Ensure replay and acknowledgement cursors advance only across events durably appended for the same workspace; never acknowledge an event before its append succeeds.',high,'implement')"}
+{"ts":1798501527,"op":"assert","clause":"trigger('workspace_event_replay_uses_committed_cursor','',project)"}
+{"ts":1798501527,"op":"assert","clause":"rule('workspace_event_recovery_preserves_event_order',architecture,'Preserve committed mutation callback order when recording workspace events, and record watcher recovery events before live fan-out.',high,'implement')"}
+{"ts":1798501528,"op":"assert","clause":"trigger('workspace_event_recovery_preserves_event_order','',project)"}
+{"ts":1798501528,"op":"assert","clause":"rule('workspace_event_sled_flush_before_success',pitfall,'Require the Sled workspace event adapter to flush synchronously before reporting an append as durable.',high,'implement')"}
+{"ts":1798501528,"op":"assert","clause":"trigger('workspace_event_sled_flush_before_success','',project)"}
+{"ts":1798501529,"op":"assert","clause":"rule('workspace_event_retention_config_fails_closed',pitfall,'Reject malformed or non-positive workspace event retention settings; use documented defaults only when settings are absent.',high,'implement')"}
+{"ts":1798501529,"op":"assert","clause":"trigger('workspace_event_retention_config_fails_closed','',project)"}
+{"ts":1798501529,"op":"assert","clause":"rule('workspace_event_store_contract_parity',test,'Ensure the in-memory and Sled workspace event stores pass the same contract tests, including ordering, retention, and replay behavior.',high,'implement')"}
+{"ts":1798501530,"op":"assert","clause":"trigger('workspace_event_store_contract_parity','',project)"}

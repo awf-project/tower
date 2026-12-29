@@ -45,12 +45,10 @@
 //!
 //! # Index invalidation
 //!
-//! A content-only replace leaves file PATHS unchanged, so the filename inverted-
-//! index token sets do not change. Only VirtualFile METADATA (size, content_hash,
-//! mtime) could be stale — and `create_file` already zeros those fields (the
-//! watcher later updates them via Modify events). After `global_replace` the
-//! domain re-calls `create_file` for each changed file, which triggers the same
-//! metadata path as spec 08: metadata zeroed, storage record updated. The
+//! Content-only replacements leave the filename index unchanged. Each successful
+//! write updates the VFS and storage with the replacement size and hash. The
+//! watcher supplies the filesystem modification time later.
+//!
 //! `search_text` (spec 07) grep is brute-force over live FS content, so it
 //! automatically sees the new bytes once the shadow-file rename completes —
 //! satisfying AC5 without any extra cache invalidation.
@@ -67,8 +65,7 @@ use std::collections::HashSet;
 
 use rayon::prelude::*;
 
-use crate::domain::mutation::atomic_write;
-use crate::domain::virtual_file::{FileMetadata, Timestamp};
+use crate::domain::mutation::{atomic_write, committed_content_metadata};
 use crate::domain::workspace::ProjectWorkspace;
 use crate::domain::{DomainError, RelativePath};
 use crate::ports::inbound::{FileReplaceError, TxReport};
@@ -249,21 +246,14 @@ impl<'a> GlobalReplaceService<'a> {
         let mut updated_virtual_files = Vec::new();
 
         for patch in patches {
+            let new_meta = committed_content_metadata(&patch.new_content);
             match atomic_write(self.fs, &patch.path, patch.new_content) {
                 Ok(()) => {
                     files_changed += 1;
                     total_replacements += patch.count;
 
-                    // Upsert VFS metadata: content-only replace leaves the path
-                    // (and therefore the FileId) unchanged. We update the metadata
-                    // in-place (zeroed size/mtime — the watcher will fill in real
-                    // values via a subsequent Modify event, same as spec 08).
+                    // Keep the committed version even if a subsequent edit races the watcher.
                     if let Some(fid) = self.workspace.get_by_path(&patch.path) {
-                        let new_meta = FileMetadata {
-                            size: 0,
-                            modified: Timestamp(0),
-                            content_hash: None,
-                        };
                         // update() only fails with StaleHandle; fid came from
                         // get_by_path so it is live — unwrap is safe.
                         self.workspace

@@ -92,6 +92,16 @@ existing configuration or ignore file: it keeps the existing file, prints a note
 creates the other one when it is missing; see
 [Configuration](https://docs.awf-project.ai/tower/user-guide/workspace-configuration/) for the schema and migration steps.
 
+Workspace event history retention is configurable per workspace. The defaults keep up to 10,000
+events, 256 subscriber checkpoints, and expire inactive checkpoints after 30 days:
+
+```toml
+[workspace_events]
+max_retained_events = 10000
+max_subscribers = 256
+subscriber_inactivity_secs = 2592000
+```
+
 After scaffolding succeeds, `tower init` also synchronizes concise Tower MCP guidance in one
 root-level agent instruction file. It updates `AGENTS.md` when present, otherwise `CLAUDE.md` when
 present, and otherwise creates `AGENTS.md`. Only Tower's marked guidance block is replaced; the

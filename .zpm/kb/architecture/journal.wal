@@ -380,3 +380,47 @@
 {"ts":1797959242,"op":"assert","clause":"arch_convention('conv_extension_watch_tool_set_match', 'extension watch restart verification', 'compare the selected extension''s expected public tool names as an exact order-independent set after restart', 'feature_168_automatic_local_extension_rebuild_and_da')"}
 {"ts":1797959242,"op":"retractall","clause":"arch_convention('conv_extension_watch_safe_diagnostics', _, _, _, _, _, _)"}
 {"ts":1797959242,"op":"assert","clause":"arch_convention('conv_extension_watch_safe_diagnostics', 'extension watch reporting', 'bound build diagnostics and redact secrets, sensitive environment values, client payloads, and active-work payloads from user-visible status', 'feature_168_automatic_local_extension_rebuild_and_da')"}
+{"ts":1798539956,"op":"retractall","clause":"arch_component(_,_,_,'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539956,"op":"retractall","clause":"arch_port(_,_,'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539956,"op":"retractall","clause":"arch_decision(_,_,_,_,'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539956,"op":"retractall","clause":"arch_convention(_,_,_,'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539957,"op":"retractall","clause":"arch_adr(_,_,'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539957,"op":"retractall","clause":"arch_feature('feature_213_persistent_workspace_event_replay',_,_)"}
+{"ts":1798539957,"op":"retractall","clause":"arch_component('config', _, _, _)"}
+{"ts":1798539957,"op":"assert","clause":"arch_component('config', infrastructure, '', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539957,"op":"retractall","clause":"arch_component('daemon', _, _, _)"}
+{"ts":1798539957,"op":"assert","clause":"arch_component('daemon', infrastructure, '', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539957,"op":"retractall","clause":"arch_component('mcp', _, _, _)"}
+{"ts":1798539957,"op":"assert","clause":"arch_component('mcp', infrastructure, '', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539957,"op":"retractall","clause":"arch_component('adapters', _, _, _)"}
+{"ts":1798539957,"op":"assert","clause":"arch_component('adapters', infrastructure, '', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539958,"op":"retractall","clause":"arch_component('storage', _, _, _)"}
+{"ts":1798539958,"op":"assert","clause":"arch_component('storage', infrastructure, '', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539958,"op":"retractall","clause":"arch_component('watcher', _, _, _)"}
+{"ts":1798539958,"op":"assert","clause":"arch_component('watcher', infrastructure, '', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539958,"op":"retractall","clause":"arch_component('workspace_event', _, _, _)"}
+{"ts":1798539958,"op":"assert","clause":"arch_component('workspace_event', infrastructure, '', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539958,"op":"retractall","clause":"arch_component('domain', _, _, _)"}
+{"ts":1798539958,"op":"assert","clause":"arch_component('domain', domain, '', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539958,"op":"retractall","clause":"arch_component('mutation', _, _, _)"}
+{"ts":1798539958,"op":"assert","clause":"arch_component('mutation', domain, '', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539959,"op":"retractall","clause":"arch_component('refactor', _, _, _)"}
+{"ts":1798539959,"op":"assert","clause":"arch_component('refactor', domain, '', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539959,"op":"retractall","clause":"arch_component('workspace_event', _, _, _)"}
+{"ts":1798539959,"op":"assert","clause":"arch_component('workspace_event', domain, '', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539959,"op":"retractall","clause":"arch_decision('dec_workspace_event_durable_commit', _, _, _, _, _)"}
+{"ts":1798539959,"op":"assert","clause":"arch_decision('dec_workspace_event_durable_commit', 'workspace event durability', 'Serialize projection and journal writes under the commit gate and synchronously flush their shared database before success; reconcile the filesystem to the journal at startup', 'The filesystem rename cannot join the database transaction, so reconciliation repairs the crash window while successful calls have a durable acknowledgement boundary', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539959,"op":"retractall","clause":"arch_decision('dec_workspace_event_single_history', _, _, _, _)"}
+{"ts":1798539959,"op":"assert","clause":"arch_decision('dec_workspace_event_single_history', 'workspace event history', 'Use WorkspaceEvent as the sole durable event model and translate at live extension delivery boundaries', 'Avoids competing histories while preserving generation-local extension delivery and fencing', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539959,"op":"retractall","clause":"arch_decision('dec_workspace_event_identity', _, _, _, _)"}
+{"ts":1798539959,"op":"assert","clause":"arch_decision('dec_workspace_event_identity', 'workspace event identity', 'Derive an opaque workspace identity on the host and derive stable event identities from it and a workspace-local monotonic cursor', 'Prevents caller-controlled namespaces and cross-workspace collisions while keeping identities stable across replay and restart', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539960,"op":"retractall","clause":"arch_decision('dec_workspace_event_replay_gaps', _, _, _, _)"}
+{"ts":1798539960,"op":"assert","clause":"arch_decision('dec_workspace_event_replay_gaps', 'workspace event replay', 'Require explicit subscriber registration and report history or subscriber-state gaps with recovery cursors', 'Bounded retention and expired checkpoints must not appear as successful empty replay or silently reuse another position', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539960,"op":"retractall","clause":"arch_decision('dec_workspace_event_bounded_retention', _, _, _, _)"}
+{"ts":1798539960,"op":"assert","clause":"arch_decision('dec_workspace_event_bounded_retention', 'workspace event retention', 'Prune event history independently of subscriber acknowledgements and bound subscriber checkpoints by inactivity and capacity', 'Slow or absent subscribers must not block indexing or cause unbounded storage growth', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539960,"op":"retractall","clause":"arch_convention('conv_workspace_event_deduplication', _, _, _)"}
+{"ts":1798539960,"op":"assert","clause":"arch_convention('conv_workspace_event_deduplication', 'workspace event publication', 'Suppress repeated deletes and create or update echoes only when the committed version is known and matches; preserve unversioned changes and lifecycle transitions', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539960,"op":"retractall","clause":"arch_convention('conv_workspace_event_metadata', _, _, _, _, _)"}
+{"ts":1798539960,"op":"assert","clause":"arch_convention('conv_workspace_event_metadata', 'workspace event history', 'Persist and expose fixed event metadata with normalized workspace-relative paths; exclude file contents, diffs, and secrets', 'feature_213_persistent_workspace_event_replay')"}
+{"ts":1798539960,"op":"retractall","clause":"arch_convention('conv_workspace_event_acknowledgements', _, _, _)"}
+{"ts":1798539960,"op":"assert","clause":"arch_convention('conv_workspace_event_acknowledgements', 'workspace event subscribers', 'Track delivered and acknowledged cursors independently per subscriber; acknowledgements are monotonic and cannot exceed delivery', 'feature_213_persistent_workspace_event_replay')"}

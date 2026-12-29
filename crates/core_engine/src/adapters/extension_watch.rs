@@ -2140,15 +2140,13 @@ impl StagedInstallationAdapter {
                 path: request.manifest.clone(),
             })
         })?;
-        let mut staged_manifest_file = create_stage_file(
-            &owned_stage.directory,
-            Path::new("extension.toml"),
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        )
-        .map_err(|_| InstallationError::StageFailed {
-            build_id,
-            path: request.manifest.clone(),
-        })?;
+        let mut staged_manifest_file =
+            create_stage_file(&owned_stage.directory, Path::new("extension.toml")).map_err(
+                |_| InstallationError::StageFailed {
+                    build_id,
+                    path: request.manifest.clone(),
+                },
+            )?;
         staged_manifest_file
             .write_all(&manifest_bytes)
             .map_err(|_| InstallationError::StageFailed {
@@ -2170,15 +2168,13 @@ impl StagedInstallationAdapter {
                 build_id,
                 path: request.artifact.clone(),
             })?;
-        let mut staged_artifact_file = create_stage_file(
-            &owned_stage.directory,
-            Path::new(artifact_name),
-            rustix::fs::Mode::from_raw_mode(permissions.mode()),
-        )
-        .map_err(|_| InstallationError::StageFailed {
-            build_id,
-            path: request.artifact.clone(),
-        })?;
+        let mut staged_artifact_file =
+            create_stage_file(&owned_stage.directory, Path::new(artifact_name)).map_err(|_| {
+                InstallationError::StageFailed {
+                    build_id,
+                    path: request.artifact.clone(),
+                }
+            })?;
         std::io::copy(&mut source_artifact_file, &mut staged_artifact_file).map_err(|_| {
             InstallationError::StageFailed {
                 build_id,
@@ -3073,11 +3069,7 @@ fn write_build_id(
     let mut encoded = [0_u8; 40];
     encoded[..8].copy_from_slice(&build_id.revision.0.to_le_bytes());
     encoded[8..].copy_from_slice(build_id.digest.as_bytes());
-    match create_stage_file(
-        &directory,
-        Path::new(INSTALLATION_BUILD_ID_FILE),
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-    ) {
+    match create_stage_file(&directory, Path::new(INSTALLATION_BUILD_ID_FILE)) {
         Ok(mut file) => file.write_all(&encoded),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             if read_build_id(&directory)? == build_id {
@@ -3316,11 +3308,7 @@ fn resolve_source_path(
     Ok(canonical)
 }
 
-fn create_stage_file(
-    directory: &fs::File,
-    path: &Path,
-    mode: rustix::fs::Mode,
-) -> std::io::Result<fs::File> {
+fn create_stage_file(directory: &fs::File, path: &Path) -> std::io::Result<fs::File> {
     rustix::fs::openat(
         directory,
         path,
@@ -3329,7 +3317,7 @@ fn create_stage_file(
             | rustix::fs::OFlags::EXCL
             | rustix::fs::OFlags::NOFOLLOW
             | rustix::fs::OFlags::CLOEXEC,
-        mode,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
     )
     .map(fs::File::from)
     .map_err(std::io::Error::from)
@@ -7494,7 +7482,8 @@ mod tests {
             );
             let metadata = fs::metadata(&executables[0]).expect("copied executable metadata");
             assert!(metadata.is_file());
-            assert_ne!(metadata.permissions().mode() & 0o111, 0);
+            let source = fs::metadata(fixture.artifact_path()).expect("source executable metadata");
+            assert_eq!(metadata.permissions(), source.permissions());
             assert_eq!(file_digest(&executables[0]), expected_build.digest);
             assert!(!fixture.launch_marker.exists());
 

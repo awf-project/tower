@@ -20,6 +20,7 @@ pub mod search;
 pub mod token;
 pub mod virtual_file;
 pub mod workspace;
+pub mod workspace_event;
 
 pub use error::DomainError;
 pub use extension_host::{
@@ -29,3 +30,8 @@ pub use extension_host::{
 pub use file_id::FileId;
 pub use virtual_file::{ContentHash, FileMetadata, RelativePath, Timestamp, VirtualFile};
 pub use workspace::{ProjectWorkspace, WorkspaceSnapshot};
+pub use workspace_event::{
+    EventCursor, EventId, EventKind, EventOrigin, HistoryGap, HistoryGapKind, ReplayOutcome,
+    ReplayPage, RetentionLimit, RetentionPolicy, SubscriberCheckpoint, SubscriberId,
+    WorkspaceEvent, WorkspaceEventDraft, WorkspaceEventError, WorkspaceId,
+};

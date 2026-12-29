@@ -270,6 +270,7 @@ fn write_reconciliation_allocator(
 /// ```
 #[derive(Debug)]
 pub struct SledStorageAdapter {
+    database: sled::Db,
     files: sled::Tree,
     paths: sled::Tree,
     blobs: sled::Tree,
@@ -374,6 +375,7 @@ impl SledStorageAdapter {
         let index = db.open_tree("index")?;
 
         let adapter = Self {
+            database: db,
             files,
             paths,
             blobs,
@@ -395,6 +397,11 @@ impl SledStorageAdapter {
         let inverted = adapter.rehydrate_index(&live_ids, checkpoint)?;
 
         Ok((adapter, workspace, inverted))
+    }
+
+    #[must_use]
+    pub fn shared_database(&self) -> sled::Db {
+        self.database.clone()
     }
 
     /// Verify the on-disk schema version or write it for a fresh database.
@@ -541,6 +548,7 @@ impl SledStorageAdapter {
     #[must_use]
     pub fn try_clone(&self) -> Self {
         Self {
+            database: self.database.clone(),
             files: self.files.clone(),
             paths: self.paths.clone(),
             blobs: self.blobs.clone(),
@@ -1370,6 +1378,35 @@ fn map_tx_abort_error(e: sled::transaction::TransactionError<TxAbort>) -> Storag
         sled::transaction::TransactionError::Abort(TxAbort::ForcedAbort) => {
             StorageError::CorruptMetadata("forced abort for test".to_owned())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_database_clones_reuse_the_open_handle() {
+        let root = tempfile::tempdir().expect("create storage fixture");
+        let (storage, _, _) = SledStorageAdapter::open(root.path()).expect("open storage");
+        let cloned_storage = storage.try_clone();
+        let shared = storage.shared_database();
+        let marker = shared
+            .open_tree("shared-handle-test")
+            .expect("open marker tree");
+        marker
+            .insert(b"owner", b"original")
+            .expect("write through shared database");
+
+        assert_eq!(
+            cloned_storage
+                .shared_database()
+                .open_tree("shared-handle-test")
+                .expect("open marker tree through cloned adapter")
+                .get(b"owner")
+                .expect("read marker"),
+            Some(sled::IVec::from(&b"original"[..]))
+        );
     }
 }
 

@@ -22,6 +22,11 @@ mod reconciliation_process;
 #[path = "support/extension_watch_process.rs"]
 mod extension_watch_process;
 
+#[test]
+fn sidecar_ownership_remains_observable_after_process_exit() {
+    reconciliation_process::assert_sidecar_ownership_after_process_exit();
+}
+
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()

@@ -44,6 +44,9 @@ pub mod filesystem;
 pub mod navigation;
 pub mod path_exclusion;
 pub mod storage;
+pub mod workspace_event;
+#[path = "../domain/workspace_event/service.rs"]
+mod workspace_event_service;
 
 // Inbound ports — use-case contracts called by external drivers.
 pub mod inbound;
@@ -68,3 +71,8 @@ pub use path_exclusion::{
     PathExclusionDecision, PathExclusionError, PathExclusionPort, PathExclusionReason,
 };
 pub use storage::{ReconciliationDelta, StoragePort};
+pub use workspace_event::{
+    LatestPathState, RetentionPlan, RetentionReport, WorkspaceEventClockPort,
+    WorkspaceEventService, WorkspaceEventServiceError, WorkspaceEventStoreError,
+    WorkspaceEventStorePort, WorkspaceEventUseCase,
+};

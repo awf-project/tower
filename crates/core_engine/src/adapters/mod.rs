@@ -49,6 +49,7 @@ pub mod process;
 pub mod shell;
 pub mod storage;
 pub mod watcher;
+pub mod workspace_event;
 
 pub use agent_memory_storage::{InMemoryAgentMemoryStorage, SledAgentMemoryStorage};
 pub use ast_index::XdgAstIndexAdapter;
@@ -63,3 +64,110 @@ pub use watcher::NotifyWatcherAdapter;
 
 #[cfg(test)]
 mod contract_tests;
+
+#[cfg(test)]
+pub(crate) mod event_test_support {
+    use super::workspace_event::{InMemoryWorkspaceEventStore, SystemClock};
+    use crate::domain::{
+        EventCursor, ReplayOutcome, RetentionPolicy, SubscriberCheckpoint, SubscriberId,
+        WorkspaceEvent, WorkspaceEventDraft, WorkspaceId,
+    };
+    use crate::ports::{
+        RetentionReport, WorkspaceEventService, WorkspaceEventServiceError, WorkspaceEventUseCase,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    pub(crate) struct RecordingWorkspaceEvents {
+        inner: WorkspaceEventService,
+        pub(crate) calls: AtomicUsize,
+        error: Option<WorkspaceEventServiceError>,
+    }
+
+    impl RecordingWorkspaceEvents {
+        pub(crate) fn failing(
+            store: Arc<InMemoryWorkspaceEventStore>,
+            error: WorkspaceEventServiceError,
+        ) -> Self {
+            Self {
+                error: Some(error),
+                ..Self::new(store)
+            }
+        }
+
+        pub(crate) fn new(store: Arc<InMemoryWorkspaceEventStore>) -> Self {
+            Self {
+                inner: WorkspaceEventService::new(
+                    store,
+                    Arc::new(SystemClock),
+                    RetentionPolicy::new(1_000, 10, 3_600).unwrap(),
+                ),
+                calls: AtomicUsize::new(0),
+                error: None,
+            }
+        }
+    }
+
+    impl WorkspaceEventUseCase for RecordingWorkspaceEvents {
+        fn record(
+            &self,
+            workspace_id: &WorkspaceId,
+            draft: WorkspaceEventDraft,
+        ) -> Result<Option<WorkspaceEvent>, WorkspaceEventServiceError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = &self.error {
+                return Err(error.clone());
+            }
+            self.inner.record(workspace_id, draft)
+        }
+
+        fn register_subscriber(
+            &self,
+            workspace_id: &WorkspaceId,
+            subscriber_id: SubscriberId,
+            cursor: Option<EventCursor>,
+        ) -> Result<SubscriberCheckpoint, WorkspaceEventServiceError> {
+            self.inner
+                .register_subscriber(workspace_id, subscriber_id, cursor)
+        }
+
+        fn replay(
+            &self,
+            workspace_id: &WorkspaceId,
+            subscriber_id: &SubscriberId,
+            cursor: Option<EventCursor>,
+            limit: usize,
+        ) -> Result<ReplayOutcome, WorkspaceEventServiceError> {
+            self.inner
+                .replay(workspace_id, subscriber_id, cursor, limit)
+        }
+
+        fn replay_from_recovery(
+            &self,
+            workspace_id: &WorkspaceId,
+            subscriber_id: &SubscriberId,
+            cursor: Option<EventCursor>,
+            limit: usize,
+        ) -> Result<ReplayOutcome, WorkspaceEventServiceError> {
+            self.inner
+                .replay_from_recovery(workspace_id, subscriber_id, cursor, limit)
+        }
+
+        fn acknowledge(
+            &self,
+            workspace_id: &WorkspaceId,
+            subscriber_id: &SubscriberId,
+            cursor: EventCursor,
+        ) -> Result<SubscriberCheckpoint, WorkspaceEventServiceError> {
+            self.inner.acknowledge(workspace_id, subscriber_id, cursor)
+        }
+
+        fn run_retention(
+            &self,
+            workspace_id: &WorkspaceId,
+        ) -> Result<RetentionReport, WorkspaceEventServiceError> {
+            self.inner.run_retention(workspace_id)
+        }
+    }
+}

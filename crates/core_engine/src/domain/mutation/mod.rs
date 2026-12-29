@@ -50,6 +50,7 @@
 mod file_mutation;
 
 pub use file_mutation::FileMutationService;
+pub(crate) use file_mutation::committed_content_metadata;
 
 #[cfg(test)]
 mod tests;

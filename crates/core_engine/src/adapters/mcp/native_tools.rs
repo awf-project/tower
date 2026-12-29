@@ -70,9 +70,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::{Component, Path};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use extension_protocol::messages as wire;
 use serde_json::{Value, json};
@@ -105,7 +106,7 @@ use crate::ports::inbound::{
 };
 use crate::ports::{
     ExtensionHostPort, FileSystemPort, NoOpExtensionHost, PathExclusionDecision,
-    PathExclusionError, PathExclusionPort, StoragePort,
+    PathExclusionError, PathExclusionPort, StoragePort, WorkspaceEventUseCase,
 };
 
 /// Canonical ordered native MCP tool surface.
@@ -159,6 +160,9 @@ pub struct EngineState {
     /// is built after `EngineState` in `main.rs`). Wired so MCP-driven
     /// mutations broadcast `on_file_changed` to extensions (e.g. the AST extension).
     extension_host: Arc<dyn ExtensionHostPort + Send + Sync>,
+    workspace_events: Option<Arc<dyn WorkspaceEventUseCase + Send + Sync>>,
+    workspace_event_commit: Option<Arc<crate::adapters::daemon::CommittedEventPublisher>>,
+    workspace_event_workspace_id: OnceLock<crate::domain::WorkspaceId>,
 }
 
 impl EngineState {
@@ -188,7 +192,73 @@ impl EngineState {
             dependency_refresh_gate: Arc::new(Mutex::new(())),
             extension_host: Arc::new(NoOpExtensionHost),
             publication: None,
+            workspace_events: None,
+            workspace_event_commit: None,
+            workspace_event_workspace_id: OnceLock::new(),
         }
+    }
+
+    pub fn new_with_workspace_events(
+        workspace: ProjectWorkspace,
+        index: InvertedIndex,
+        storage: Box<dyn StoragePort + Send + Sync>,
+        fs: Box<dyn FileSystemPort + Send + Sync>,
+        workspace_events: Arc<dyn WorkspaceEventUseCase + Send + Sync>,
+    ) -> Self {
+        let mut state = Self::new(workspace, index, storage, fs);
+        state.workspace_events = Some(workspace_events);
+        state
+    }
+
+    // Standalone engines dispatch callbacks directly, but still share the
+    // watcher's commit gate and sequence to invalidate in-flight snapshots.
+    fn commit_publisher(&self) -> Option<&Arc<crate::adapters::daemon::CommittedEventPublisher>> {
+        self.publication
+            .as_ref()
+            .or(self.workspace_event_commit.as_ref())
+    }
+
+    pub fn workspace_event_use_case(&self) -> Option<Arc<dyn WorkspaceEventUseCase + Send + Sync>> {
+        let use_case = self.workspace_events.clone()?;
+        if let Some(context) = self
+            .commit_publisher()
+            .and_then(|publisher| publisher.workspace_event_recording())
+            && Arc::ptr_eq(&use_case, &context.use_case)
+        {
+            let _ = self.workspace_event_workspace_id.set(context.workspace_id);
+        }
+        Some(use_case)
+    }
+
+    fn mutation_recording_context(
+        &self,
+        publisher: Option<&crate::adapters::daemon::CommittedEventPublisher>,
+    ) -> Result<
+        Option<crate::adapters::daemon::publication::WorkspaceEventRecordingContext>,
+        ToolError,
+    > {
+        let Some(use_case) = &self.workspace_events else {
+            return Ok(None);
+        };
+        let context = publisher
+            .and_then(|publisher| publisher.workspace_event_recording())
+            .ok_or_else(workspace_event_commit_failed)?;
+        if !Arc::ptr_eq(use_case, &context.use_case)
+            || self
+                .workspace_event_workspace_id
+                .get_or_init(|| context.workspace_id.clone())
+                != &context.workspace_id
+        {
+            return Err(workspace_event_commit_failed());
+        }
+        Ok(Some(context))
+    }
+
+    pub fn configure_workspace_event_commit(
+        &mut self,
+        publisher: Arc<crate::adapters::daemon::CommittedEventPublisher>,
+    ) {
+        self.workspace_event_commit = Some(publisher);
     }
 
     /// Inject the real extension host after construction.
@@ -1265,22 +1335,278 @@ fn port_err_to_tool_error(err: crate::ports::PortError) -> ToolError {
     }
 }
 
+#[cfg(feature = "startup-test-hooks")]
+#[derive(Clone, Copy)]
+enum MutationPhase {
+    BeforeAppend,
+    AfterFlush,
+}
+
+#[cfg(feature = "startup-test-hooks")]
+struct MutationStage<'a> {
+    phase: MutationPhase,
+    workspace: Option<&'a std::path::Path>,
+}
+
+#[cfg(feature = "startup-test-hooks")]
+impl<'a> MutationStage<'a> {
+    fn new(phase: MutationPhase, workspace: Option<&'a std::path::Path>) -> Self {
+        Self { phase, workspace }
+    }
+
+    #[cfg(test)]
+    #[allow(non_upper_case_globals)]
+    const BeforeAppend: Self = Self {
+        phase: MutationPhase::BeforeAppend,
+        workspace: None,
+    };
+    #[cfg(test)]
+    #[allow(non_upper_case_globals)]
+    const AfterFlush: Self = Self {
+        phase: MutationPhase::AfterFlush,
+        workspace: None,
+    };
+}
+
+#[cfg(feature = "startup-test-hooks")]
+impl MutationPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::BeforeAppend => "before_append",
+            Self::AfterFlush => "after_flush",
+        }
+    }
+}
+
+#[cfg(feature = "startup-test-hooks")]
+fn mutation_milestone_with_timeout(
+    stage: MutationStage,
+    workspace: Option<&std::path::Path>,
+    timeout: std::time::Duration,
+) -> Result<(), ToolError> {
+    use std::io::Write as _;
+    use std::time::Instant;
+
+    fn failed() -> ToolError {
+        ToolError::ExecutionFailed("workspace event commit failed".to_owned())
+    }
+
+    let stage = stage.phase;
+    let control_dir = std::env::var_os("TOWER_EVENT_CONTROL_DIR");
+    let selector = std::env::var_os("TOWER_EVENT_STOP");
+    if control_dir.is_none() && selector.is_none() {
+        return Ok(());
+    }
+    let (control_dir, selector) = match (control_dir, selector) {
+        (Some(control_dir), Some(selector)) => (std::path::PathBuf::from(control_dir), selector),
+        _ => return Err(failed()),
+    };
+    let selector = selector.to_str().ok_or_else(failed)?;
+    if !matches!(selector, "before_append" | "after_flush") {
+        return Err(failed());
+    }
+    if selector != stage.as_str() {
+        return Ok(());
+    }
+
+    let control_dir = control_dir.canonicalize().map_err(|_| failed())?;
+    if !control_dir.is_dir() {
+        return Err(failed());
+    }
+    let workspace = workspace
+        .ok_or_else(failed)?
+        .canonicalize()
+        .map_err(|_| failed())?;
+    if control_dir.starts_with(&workspace) {
+        return Err(failed());
+    }
+    if std::fs::read_dir(&control_dir)
+        .map_err(|_| failed())?
+        .next()
+        .is_some()
+    {
+        return Err(failed());
+    }
+
+    static SIGNAL_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = SIGNAL_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = control_dir.join(format!(".stage-{}-{sequence}.tmp", std::process::id()));
+    let stage_path = control_dir.join("stage");
+    let release = control_dir.join("release");
+    if stage_path.exists() || (matches!(stage, MutationPhase::BeforeAppend) && release.exists()) {
+        return Err(failed());
+    }
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(stage.as_str().as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, &stage_path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(failed());
+    }
+
+    if matches!(stage, MutationPhase::BeforeAppend) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match std::fs::metadata(&release) {
+                Ok(metadata) if metadata.is_file() && metadata.len() == 0 => break,
+                Ok(_) => return Err(failed()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(failed()),
+            }
+            if Instant::now() >= deadline {
+                return Err(failed());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "startup-test-hooks")]
+fn mutation_milestone(stage: MutationStage) -> Result<(), ToolError> {
+    let workspace = stage.workspace;
+    mutation_milestone_with_timeout(stage, workspace, std::time::Duration::from_secs(30))
+}
+
+struct RenameEventFs<'a> {
+    inner: &'a mut dyn FileSystemPort,
+    tracked: HashMap<RelativePath, FileId>,
+    events: &'a crate::adapters::daemon::publication::BufferedEvents,
+}
+
+impl FileSystemPort for RenameEventFs<'_> {
+    fn read(&self, path: &RelativePath) -> Result<Vec<u8>, crate::ports::PortError> {
+        self.inner.read(path)
+    }
+
+    fn write(&mut self, path: RelativePath, bytes: Vec<u8>) -> Result<(), crate::ports::PortError> {
+        self.inner.write(path, bytes)
+    }
+
+    fn rename(
+        &mut self,
+        from: &RelativePath,
+        to: RelativePath,
+    ) -> Result<(), crate::ports::PortError> {
+        self.inner.rename(from, to.clone())?;
+        if let Some(file_id) = self.tracked.get(&to) {
+            self.events.on_file_changed(*file_id, &to);
+        }
+        Ok(())
+    }
+
+    fn delete(&mut self, path: &RelativePath) -> Result<(), crate::ports::PortError> {
+        self.inner.delete(path)
+    }
+
+    fn mkdir(&mut self, path: RelativePath) -> Result<(), crate::ports::PortError> {
+        self.inner.mkdir(path)
+    }
+
+    fn scan(&self) -> Vec<RelativePath> {
+        self.inner.scan()
+    }
+
+    fn workspace_root(&self) -> Option<std::path::PathBuf> {
+        self.inner.workspace_root()
+    }
+}
+
 pub(crate) fn with_mutation_service<T>(
     state: &Arc<RwLock<EngineState>>,
     f: impl FnOnce(&mut FileMutationService<'_>) -> Result<T, DomainError>,
 ) -> Result<T, ToolError> {
+    with_mutation_service_inner(state, false, f)
+}
+
+fn with_mutation_service_observing_renames<T>(
+    state: &Arc<RwLock<EngineState>>,
+    f: impl FnOnce(&mut FileMutationService<'_>) -> Result<T, DomainError>,
+) -> Result<T, ToolError> {
+    with_mutation_service_inner(state, true, f)
+}
+
+fn workspace_event_commit_failed() -> ToolError {
+    ToolError::ExecutionFailed("workspace event commit failed".to_owned())
+}
+
+fn record_committed_mutation(
+    context: &crate::adapters::daemon::publication::WorkspaceEventRecordingContext,
+    before: &crate::domain::WorkspaceSnapshot,
+    after: &crate::domain::WorkspaceSnapshot,
+    events: &[crate::adapters::daemon::CommittedFileEvent],
+    _fs: &dyn FileSystemPort,
+) -> Result<(), ToolError> {
+    use crate::ports::WorkspaceEventClockPort;
+
+    #[cfg(feature = "startup-test-hooks")]
+    let workspace_root = _fs.workspace_root();
+    #[cfg(feature = "startup-test-hooks")]
+    mutation_milestone(MutationStage::new(
+        MutationPhase::BeforeAppend,
+        workspace_root.as_deref(),
+    ))?;
+    let drafts = crate::adapters::daemon::publication::snapshot_changes_to_workspace_event_drafts(
+        before,
+        after,
+        events,
+        crate::domain::EventOrigin::TowerMutation,
+        crate::adapters::workspace_event::SystemClock::new().now_utc(),
+    )
+    .map_err(|_| workspace_event_commit_failed())?;
+    #[cfg(feature = "startup-test-hooks")]
+    let mut appended = false;
+    for draft in drafts {
+        let _recorded = context
+            .use_case
+            .record(&context.workspace_id, draft)
+            .map_err(|_| workspace_event_commit_failed())?;
+        #[cfg(feature = "startup-test-hooks")]
+        {
+            appended |= _recorded.is_some();
+        }
+    }
+    #[cfg(feature = "startup-test-hooks")]
+    if appended {
+        mutation_milestone(MutationStage::new(
+            MutationPhase::AfterFlush,
+            workspace_root.as_deref(),
+        ))?;
+    }
+    Ok(())
+}
+
+fn with_mutation_service_inner<T>(
+    state: &Arc<RwLock<EngineState>>,
+    observe_renames: bool,
+    f: impl FnOnce(&mut FileMutationService<'_>) -> Result<T, DomainError>,
+) -> Result<T, ToolError> {
     use crate::adapters::daemon::publication::BufferedEvents;
-    let publication = state.read().map_err(lock_poisoned)?.publication.clone();
-    let commit = publication
+
+    let (publication, commit_publication, recording) = {
+        let guard = state.read().map_err(lock_poisoned)?;
+        let publication = guard.publication.clone();
+        let commit_publication = guard.commit_publisher().cloned();
+        let recording = guard.mutation_recording_context(commit_publication.as_deref())?;
+        (publication, commit_publication, recording)
+    };
+    let commit = commit_publication
         .as_ref()
         .map(|publisher| publisher.commit_lock());
-    if let Some(publisher) = &publication {
+    if let Some(publisher) = &commit_publication {
         publisher
             .check_capacity()
             .map_err(|_| ToolError::ExecutionFailed("commit publication unavailable".to_owned()))?;
     }
     let events = BufferedEvents::default();
-    let (result, host) = {
+    let (result, host, direct_events) = {
         let mut guard = state.write().map_err(lock_poisoned)?;
         let ws_arc = Arc::clone(&guard.workspace);
         let idx_arc = Arc::clone(&guard.index);
@@ -1288,41 +1614,85 @@ pub(crate) fn with_mutation_service<T>(
         let mut idx = idx_arc.write().map_err(lock_poisoned)?;
         let engine = &mut *guard;
         let host = Arc::clone(&engine.extension_host);
-        let mut svc = FileMutationService::new(
-            engine.fs.as_mut(),
-            &mut ws,
-            &mut idx,
-            engine.storage.as_mut(),
-            &events,
-        );
-        let result = f(&mut svc).map_err(domain_err_to_tool_error);
-        if let Some(publisher) = &publication {
-            publisher
-                .commit_events(
-                    events
-                        .take()
-                        .into_iter()
-                        .map(|event| match event {
-                            crate::adapters::daemon::CommittedFileEvent::Changed {
-                                file_id,
-                                path,
-                            } if ws.get(file_id).is_err() => {
-                                crate::adapters::daemon::CommittedFileEvent::Deleted { path }
-                            }
-                            event => event,
-                        })
-                        .collect(),
-                )
-                .map_err(|_| {
-                    ToolError::ExecutionFailed("commit publication unavailable".to_owned())
-                })?;
+        let before = recording.as_ref().map(|_| ws.snapshot());
+        let result = if observe_renames {
+            let tracked = ws
+                .snapshot()
+                .files
+                .into_iter()
+                .map(|file| (file.path, file.id))
+                .collect();
+            let mut fs = RenameEventFs {
+                inner: engine.fs.as_mut(),
+                tracked,
+                events: &events,
+            };
+            let mut svc = FileMutationService::new(
+                &mut fs,
+                &mut ws,
+                &mut idx,
+                engine.storage.as_mut(),
+                &events,
+            );
+            f(&mut svc).map_err(domain_err_to_tool_error)
+        } else {
+            let mut svc = FileMutationService::new(
+                engine.fs.as_mut(),
+                &mut ws,
+                &mut idx,
+                engine.storage.as_mut(),
+                &events,
+            );
+            f(&mut svc).map_err(domain_err_to_tool_error)
+        };
+        let mut callback_events = events.take();
+        if result.is_err() {
+            callback_events.clear();
         }
-        (result, host)
+        let committed_events = callback_events
+            .iter()
+            .cloned()
+            .map(|event| match event {
+                crate::adapters::daemon::CommittedFileEvent::Changed { file_id, path }
+                    if ws.get(file_id).is_err() =>
+                {
+                    crate::adapters::daemon::CommittedFileEvent::Deleted { path }
+                }
+                event => event,
+            })
+            .collect::<Vec<_>>();
+        if let (Some(context), Some(before)) = (&recording, before)
+            && !committed_events.is_empty()
+        {
+            record_committed_mutation(
+                context,
+                &before,
+                &ws.snapshot(),
+                &committed_events,
+                engine.fs.as_ref(),
+            )?;
+        }
+        let direct_events = if publication
+            .as_ref()
+            .is_none_or(|publisher| !publisher.has_subscribers())
+        {
+            callback_events
+        } else {
+            Vec::new()
+        };
+        if let Some(publisher) = &commit_publication
+            && result.is_ok()
+        {
+            publisher.commit_events(committed_events).map_err(|_| {
+                ToolError::ExecutionFailed("commit publication unavailable".to_owned())
+            })?;
+        }
+        (result, host, direct_events)
     };
     drop(commit);
     // Compatibility callers without the daemon publisher still receive the
     // same notifications, but never under workspace/index/state locks.
-    for event in events.take() {
+    for event in direct_events {
         use crate::adapters::daemon::CommittedFileEvent;
         match event {
             CommittedFileEvent::Indexed { file_id, path } => host.on_file_indexed(file_id, &path),
@@ -1377,7 +1747,7 @@ fn call_global_replace(state: &Arc<RwLock<EngineState>>, args: Value) -> Result<
     // malformed map (non-object, or non-string value) is rejected, not ignored.
     let expected_versions = optional_version_map(&args, "expected_versions")?;
 
-    let report = with_mutation_service(state, |svc| {
+    let report = with_mutation_service_observing_renames(state, |svc| {
         svc.global_replace_cas(target, replacement, expected_versions)
     })?;
 
@@ -1429,7 +1799,7 @@ fn call_reindex(state: &Arc<RwLock<EngineState>>) -> Result<Value, ToolError> {
     let (publication, dependency_source, dependency_limits, dependency_snapshot, refresh_gate) = {
         let guard = state.read().map_err(lock_poisoned)?;
         (
-            guard.publication.clone(),
+            guard.commit_publisher().cloned(),
             Arc::clone(&guard.dependency_source),
             guard.dependency_limits,
             Arc::clone(&guard.dependency_snapshot),
@@ -1439,52 +1809,60 @@ fn call_reindex(state: &Arc<RwLock<EngineState>>) -> Result<Value, ToolError> {
     let _refresh = refresh_gate
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    let dependency_candidate = dependency_source.build_snapshot(&dependency_limits);
-    let baseline = publication
-        .as_ref()
-        .map(|publisher| publisher.capture_cut())
-        .transpose()
-        .map_err(|_| ToolError::ExecutionFailed("commit publication unavailable".to_owned()))?;
-    // Filesystem enumeration stays outside the publication/authoritative locks.
-    let entries: Vec<(RelativePath, FileMetadata)> = {
-        let guard = state.read().map_err(lock_poisoned)?;
-        match guard.fs.workspace_root() {
-            Some(root) => crate::adapters::fs::scan::collect_workspace_files(&root),
-            None => guard
-                .fs
-                .scan()
-                .into_iter()
-                .filter(|path| !crate::domain::mutation::is_tmp_artifact(path))
-                .map(|path| {
-                    let bytes = guard.fs.read(&path).unwrap_or_default();
-                    let metadata = FileMetadata {
-                        size: bytes.len() as u64,
-                        modified: crate::domain::virtual_file::Timestamp(0),
-                        content_hash: Some(crate::adapters::fs::scan::content_hash_of(&bytes)),
-                    };
-                    (path, metadata)
-                })
-                .collect(),
-        }
-    };
-    let _commit = publication
-        .as_ref()
-        .map(|publisher| publisher.commit_lock());
-    if let Some(publisher) = &publication {
-        publisher
-            .check_capacity()
+    // A burst of watcher events can overlap an explicit rescan. Retry
+    // outside the commit gate, but bound the work under continuous writes.
+    let mut retries_left = 3;
+    let (dependency_candidate, entries, _commit) = loop {
+        let dependency_candidate = dependency_source.build_snapshot(&dependency_limits);
+        let baseline = publication
+            .as_ref()
+            .map(|publisher| publisher.capture_cut())
+            .transpose()
             .map_err(|_| ToolError::ExecutionFailed("commit publication unavailable".to_owned()))?;
-        if Some(
-            publisher.capture_cut().map_err(|_| {
+        // Filesystem enumeration stays outside the publication/authoritative locks.
+        let entries: Vec<(RelativePath, FileMetadata)> = {
+            let guard = state.read().map_err(lock_poisoned)?;
+            match guard.fs.workspace_root() {
+                Some(root) => crate::adapters::fs::scan::collect_workspace_files(&root),
+                None => guard
+                    .fs
+                    .scan()
+                    .into_iter()
+                    .filter(|path| !crate::domain::mutation::is_tmp_artifact(path))
+                    .map(|path| {
+                        let bytes = guard.fs.read(&path).unwrap_or_default();
+                        let metadata = FileMetadata {
+                            size: bytes.len() as u64,
+                            modified: crate::domain::virtual_file::Timestamp(0),
+                            content_hash: Some(crate::adapters::fs::scan::content_hash_of(&bytes)),
+                        };
+                        (path, metadata)
+                    })
+                    .collect(),
+            }
+        };
+        let commit = publication
+            .as_ref()
+            .map(|publisher| publisher.commit_lock());
+        if let Some(publisher) = &publication {
+            publisher.check_capacity().map_err(|_| {
                 ToolError::ExecutionFailed("commit publication unavailable".to_owned())
-            })?,
-        ) != baseline
-        {
-            return Err(ToolError::ExecutionFailed(
-                "workspace changed during reindex; retry the operation".to_owned(),
-            ));
+            })?;
+            if Some(publisher.capture_cut().map_err(|_| {
+                ToolError::ExecutionFailed("commit publication unavailable".to_owned())
+            })?) != baseline
+            {
+                if retries_left > 0 {
+                    retries_left -= 1;
+                    continue;
+                }
+                return Err(ToolError::ExecutionFailed(
+                    "workspace changed during reindex; retry the operation".to_owned(),
+                ));
+            }
         }
-    }
+        break (dependency_candidate, entries, commit);
+    };
     let mut guard = state.write().map_err(lock_poisoned)?;
     let workspace = guard.workspace_arc();
     let index = guard.index_arc();
@@ -2017,8 +2395,8 @@ fn with_path_rename_state<T>(
     let publication = state
         .read()
         .unwrap_or_else(|p| p.into_inner())
-        .publication
-        .clone();
+        .commit_publisher()
+        .cloned();
     let _commit = publication
         .as_ref()
         .map(|publisher| publisher.commit_lock());
@@ -2443,10 +2821,12 @@ fn lock_poisoned<G>(_: std::sync::PoisonError<G>) -> ToolError {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, RwLock};
 
     use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
 
     use super::{
         DependencyScanError, DependencySnapshotSource, EXPECTED_NATIVE_TOOL_NAMES, EngineState,
@@ -2454,10 +2834,14 @@ mod tests {
         classify_search_locator, optional_search_scope, tool_find_file_desc, tool_search_text_desc,
         workspace_path_from_search_locator,
     };
+    #[cfg(feature = "startup-test-hooks")]
+    use super::{MutationStage, mutation_milestone_with_timeout};
+    use crate::adapters::daemon::CommittedEventPublisher;
+    use crate::adapters::daemon::publication::WorkspaceEventRecordingContext;
     use crate::adapters::mcp::registry::ToolRegistry;
     use crate::adapters::mcp::types::ToolError;
+    use crate::adapters::workspace_event::InMemoryWorkspaceEventStore;
     use crate::adapters::{InMemoryFs, InMemoryStorage};
-    use crate::domain::RelativePath;
     use crate::domain::index::InvertedIndex;
     use crate::domain::search::{
         DependencyIndexIssue, DependencyIndexIssueReason, DependencyIndexLimits,
@@ -2467,8 +2851,14 @@ mod tests {
     use crate::domain::token::tokenize;
     use crate::domain::virtual_file::FileMetadata;
     use crate::domain::workspace::ProjectWorkspace;
+    use crate::domain::{
+        ContentHash, EventCursor, EventKind, EventOrigin, RelativePath, ReplayOutcome,
+        SubscriberId, WorkspaceEvent, WorkspaceEventError, WorkspaceId,
+    };
     use crate::ports::{
         FileSystemPort, PortError, ReconciliationDelta, StoragePort as StoragePortTrait,
+        WorkspaceEventServiceError, WorkspaceEventStoreError, WorkspaceEventStorePort,
+        WorkspaceEventUseCase,
     };
 
     #[derive(Clone, Default)]
@@ -2511,6 +2901,42 @@ mod tests {
         fn scan(&self) -> Vec<RelativePath> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Vec::new()
+        }
+    }
+
+    struct ExternalChangeOnRenameFs {
+        inner: InMemoryFs,
+    }
+
+    impl FileSystemPort for ExternalChangeOnRenameFs {
+        fn read(&self, path: &RelativePath) -> Result<Vec<u8>, PortError> {
+            self.inner.read(path)
+        }
+
+        fn write(&mut self, path: RelativePath, bytes: Vec<u8>) -> Result<(), PortError> {
+            self.inner.write(path, bytes)
+        }
+
+        fn rename(&mut self, from: &RelativePath, to: RelativePath) -> Result<(), PortError> {
+            self.inner.rename(from, to.clone())?;
+            if to == RelativePath::new("a.txt") {
+                self.inner.write(to, b"external".to_vec())?;
+                self.inner
+                    .write(RelativePath::new("b.txt"), b"external".to_vec())?;
+            }
+            Ok(())
+        }
+
+        fn delete(&mut self, path: &RelativePath) -> Result<(), PortError> {
+            self.inner.delete(path)
+        }
+
+        fn mkdir(&mut self, path: RelativePath) -> Result<(), PortError> {
+            self.inner.mkdir(path)
+        }
+
+        fn scan(&self) -> Vec<RelativePath> {
+            self.inner.scan()
         }
     }
 
@@ -2667,6 +3093,465 @@ mod tests {
 
     fn make_registry(state: Arc<RwLock<EngineState>>) -> NativeToolRegistry {
         NativeToolRegistry::new(state)
+    }
+
+    use crate::adapters::event_test_support::RecordingWorkspaceEvents;
+
+    fn event_aware_state(
+        files: &[(&str, &str)],
+        use_case: Arc<dyn WorkspaceEventUseCase + Send + Sync>,
+        workspace_id: &WorkspaceId,
+    ) -> Arc<RwLock<EngineState>> {
+        let mut workspace = ProjectWorkspace::new();
+        let mut index = InvertedIndex::new();
+        let mut storage = InMemoryStorage::new();
+        let mut fs = InMemoryFs::new();
+        for (path, content) in files {
+            let path = RelativePath::new(*path);
+            let id = workspace
+                .insert(path.clone(), FileMetadata::default())
+                .unwrap();
+            index.insert(id, &tokenize(path.as_str()));
+            fs.write(path, content.as_bytes().to_vec()).unwrap();
+            storage.put(workspace.get(id).unwrap().clone()).unwrap();
+        }
+        let publisher = Arc::new(CommittedEventPublisher::new(1));
+        publisher
+            .configure_workspace_event_recording(WorkspaceEventRecordingContext {
+                workspace_id: workspace_id.clone(),
+                use_case: Arc::clone(&use_case),
+            })
+            .unwrap();
+        let mut state = EngineState::new_with_workspace_events(
+            workspace,
+            index,
+            Box::new(storage),
+            Box::new(fs),
+            use_case,
+        );
+        state.publication = Some(publisher);
+        Arc::new(RwLock::new(state))
+    }
+
+    fn replayed_events(
+        use_case: &dyn WorkspaceEventUseCase,
+        workspace_id: &WorkspaceId,
+        subscriber_id: &SubscriberId,
+    ) -> Vec<WorkspaceEvent> {
+        match use_case
+            .replay(workspace_id, subscriber_id, None, 100)
+            .unwrap()
+        {
+            ReplayOutcome::Page(page) => page.events,
+            ReplayOutcome::Gap(gap) => panic!("unexpected history gap: {gap:?}"),
+        }
+    }
+
+    #[test]
+    fn event_aware_state_requires_matching_recording_context_before_mutation() {
+        let legacy = EngineState::new(
+            ProjectWorkspace::new(),
+            InvertedIndex::new(),
+            Box::new(InMemoryStorage::new()),
+            Box::new(InMemoryFs::new()),
+        );
+        assert!(legacy.workspace_event_use_case().is_none());
+
+        let workspace_id = WorkspaceId::new("e".repeat(64)).unwrap();
+        let store = Arc::new(InMemoryWorkspaceEventStore::new());
+        let recorder = Arc::new(RecordingWorkspaceEvents::new(Arc::clone(&store)));
+        let use_case: Arc<dyn WorkspaceEventUseCase + Send + Sync> = recorder.clone();
+        let state = event_aware_state(&[], Arc::clone(&use_case), &workspace_id);
+        let injected = state
+            .read()
+            .unwrap()
+            .workspace_event_use_case()
+            .expect("event-aware state must preserve the injected use case");
+        assert!(Arc::ptr_eq(&injected, &use_case));
+
+        let other_workspace = WorkspaceId::new("f".repeat(64)).unwrap();
+        let other_store = Arc::new(InMemoryWorkspaceEventStore::new());
+        let other_recorder = Arc::new(RecordingWorkspaceEvents::new(other_store));
+        let other_use_case: Arc<dyn WorkspaceEventUseCase + Send + Sync> = other_recorder.clone();
+        let contexts = [
+            None,
+            Some(WorkspaceEventRecordingContext {
+                workspace_id: other_workspace,
+                use_case: Arc::clone(&use_case),
+            }),
+            Some(WorkspaceEventRecordingContext {
+                workspace_id: workspace_id.clone(),
+                use_case: other_use_case,
+            }),
+        ];
+
+        for context in contexts {
+            let publisher = Arc::new(CommittedEventPublisher::new(1));
+            if let Some(context) = context {
+                publisher
+                    .configure_workspace_event_recording(context)
+                    .unwrap();
+            }
+            state.write().unwrap().publication = Some(publisher);
+            let mut registry = make_registry(Arc::clone(&state));
+
+            assert!(
+                registry
+                    .call(
+                        "tower_create_file",
+                        json!({ "path": "must-not-mutate.txt", "content": "unchanged" }),
+                        &crate::domain::NeverCancelled,
+                    )
+                    .is_err(),
+                "missing or inconsistent recording contexts must reject before mutation"
+            );
+            let state_guard = state.read().unwrap();
+            assert!(
+                state_guard
+                    .workspace
+                    .read()
+                    .unwrap()
+                    .get_by_path(&RelativePath::new("must-not-mutate.txt"))
+                    .is_none()
+            );
+            assert!(matches!(
+                state_guard
+                    .fs
+                    .read(&RelativePath::new("must-not-mutate.txt")),
+                Err(PortError::NotFound)
+            ));
+            assert_eq!(recorder.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(store.head_cursor(&workspace_id).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn mutation_event_records_only_committed_file_changes() {
+        #[derive(Clone, Copy)]
+        enum Operation {
+            Create,
+            Edit,
+            Delete,
+            Replace,
+            NoOpReplace,
+        }
+        let cases = [
+            (
+                Operation::Create,
+                Vec::new(),
+                1,
+                1,
+                json!({ "created": true }),
+            ),
+            (
+                Operation::Edit,
+                vec![("a.txt", "abc")],
+                1,
+                1,
+                json!({ "files_changed": 1, "replacements": 1, "errors": [] }),
+            ),
+            (
+                Operation::Delete,
+                vec![("a.txt", "abc")],
+                1,
+                1,
+                json!({ "deleted": true }),
+            ),
+            (
+                Operation::Replace,
+                vec![("a.txt", "x x"), ("b.txt", "x"), ("c.txt", "z")],
+                2,
+                3,
+                json!({ "files_changed": 2, "replacements": 3, "errors": [] }),
+            ),
+            (
+                Operation::NoOpReplace,
+                vec![("a.txt", "abc")],
+                0,
+                0,
+                json!({ "files_changed": 0, "replacements": 0, "errors": [] }),
+            ),
+        ];
+
+        for (operation, files, expected_events, expected_replacements, expected_payload) in cases {
+            let store = Arc::new(InMemoryWorkspaceEventStore::new());
+            let recorder = Arc::new(RecordingWorkspaceEvents::new(Arc::clone(&store)));
+            let use_case: Arc<dyn WorkspaceEventUseCase + Send + Sync> = recorder.clone();
+            let workspace_id = WorkspaceId::new("c".repeat(64)).unwrap();
+            let subscriber_id = SubscriberId::new("mutation-test".to_owned()).unwrap();
+            let state = event_aware_state(&files, use_case, &workspace_id);
+            let baseline_checkpoint = recorder
+                .register_subscriber(&workspace_id, subscriber_id.clone(), None)
+                .unwrap();
+            let baseline_head = store.head_cursor(&workspace_id).unwrap();
+            let baseline_calls = recorder.calls.load(Ordering::SeqCst);
+            let baseline_events = store
+                .replay_events(&workspace_id, None, std::num::NonZeroUsize::MAX)
+                .unwrap();
+            assert!(baseline_events.is_empty() && baseline_head.is_none());
+            let mut registry = make_registry(state);
+
+            let actual = match operation {
+                Operation::Create => registry.call(
+                    "tower_create_file",
+                    json!({ "path": "a.txt", "content": "created" }),
+                    &crate::domain::NeverCancelled,
+                ),
+                Operation::Edit => registry.call(
+                    "tower_edit_range",
+                    json!({ "path": "a.txt", "start_byte": 1, "end_byte": 2, "replacement": "Z" }),
+                    &crate::domain::NeverCancelled,
+                ),
+                Operation::Delete => registry.call(
+                    "tower_delete_file",
+                    json!({ "path": "a.txt" }),
+                    &crate::domain::NeverCancelled,
+                ),
+                Operation::Replace => registry.call(
+                    "tower_global_replace",
+                    json!({ "target": "x", "replacement": "y" }),
+                    &crate::domain::NeverCancelled,
+                ),
+                Operation::NoOpReplace => registry.call(
+                    "tower_global_replace",
+                    json!({ "target": "absent", "replacement": "y" }),
+                    &crate::domain::NeverCancelled,
+                ),
+            }
+            .unwrap();
+
+            assert_eq!(actual, expected_payload);
+            assert_eq!(
+                recorder.calls.load(Ordering::SeqCst) - baseline_calls,
+                expected_events
+            );
+            if expected_events == 0 {
+                assert_eq!(
+                    store
+                        .checkpoint(&workspace_id, &subscriber_id)
+                        .unwrap()
+                        .as_ref(),
+                    Some(&baseline_checkpoint)
+                );
+            }
+            let events = replayed_events(&*recorder, &workspace_id, &subscriber_id);
+            assert_eq!(events.len(), expected_events);
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event.origin == EventOrigin::TowerMutation)
+            );
+            let actual_changes = events
+                .iter()
+                .map(|event| (event.path.as_str(), event.kind))
+                .collect::<Vec<_>>();
+            let expected_changes = match operation {
+                Operation::Create => vec![("a.txt", EventKind::Created)],
+                Operation::Edit => vec![("a.txt", EventKind::Updated)],
+                Operation::Delete => vec![("a.txt", EventKind::Deleted)],
+                Operation::Replace => {
+                    vec![("a.txt", EventKind::Updated), ("b.txt", EventKind::Updated)]
+                }
+                Operation::NoOpReplace => Vec::new(),
+            };
+            assert_eq!(actual_changes, expected_changes);
+            let expected_versions = match operation {
+                Operation::Create => vec![Some(content_hash(b"created"))],
+                Operation::Edit => vec![Some(content_hash(b"aZc"))],
+                Operation::Delete => vec![None],
+                Operation::Replace => vec![Some(content_hash(b"y y")), Some(content_hash(b"y"))],
+                Operation::NoOpReplace => Vec::new(),
+            };
+            assert_eq!(
+                events.iter().map(|event| event.version).collect::<Vec<_>>(),
+                expected_versions,
+                "each mutation event must carry its exact post-commit version, except deletion"
+            );
+            assert_eq!(
+                store.head_cursor(&workspace_id).unwrap(),
+                if expected_events == 0 {
+                    baseline_head
+                } else {
+                    Some(EventCursor::new(expected_events as u64).unwrap())
+                }
+            );
+            let checkpoint = store
+                .checkpoint(&workspace_id, &subscriber_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                checkpoint.acknowledged_cursor,
+                baseline_checkpoint.acknowledged_cursor
+            );
+            assert_eq!(
+                actual["replacements"]
+                    .as_u64()
+                    .unwrap_or(expected_replacements as u64),
+                expected_replacements as u64
+            );
+        }
+    }
+
+    #[test]
+    fn mutation_event_ignores_unrelated_external_snapshot_changes() {
+        let store = Arc::new(InMemoryWorkspaceEventStore::new());
+        let recorder = Arc::new(RecordingWorkspaceEvents::new(Arc::clone(&store)));
+        let use_case: Arc<dyn WorkspaceEventUseCase + Send + Sync> = recorder.clone();
+        let workspace_id = WorkspaceId::new("e".repeat(64)).unwrap();
+        let subscriber_id = SubscriberId::new("origin-race-test".to_owned()).unwrap();
+        recorder
+            .register_subscriber(&workspace_id, subscriber_id.clone(), None)
+            .unwrap();
+
+        let mut workspace = ProjectWorkspace::new();
+        let mut index = InvertedIndex::new();
+        let mut storage = InMemoryStorage::new();
+        let b_path = RelativePath::new("b.txt");
+        let b_id = workspace
+            .insert(b_path.clone(), FileMetadata::default())
+            .unwrap();
+        index.insert(b_id, &tokenize(b_path.as_str()));
+        storage.put(workspace.get(b_id).unwrap().clone()).unwrap();
+        let mut fs = InMemoryFs::new();
+        fs.write(b_path, b"original".to_vec()).unwrap();
+
+        let publisher = Arc::new(CommittedEventPublisher::new(1));
+        publisher
+            .configure_workspace_event_recording(WorkspaceEventRecordingContext {
+                workspace_id: workspace_id.clone(),
+                use_case: Arc::clone(&use_case),
+            })
+            .unwrap();
+        let mut engine = EngineState::new_with_workspace_events(
+            workspace,
+            index,
+            Box::new(storage),
+            Box::new(ExternalChangeOnRenameFs { inner: fs }),
+            use_case,
+        );
+        engine.publication = Some(publisher);
+        let mut registry = make_registry(Arc::new(RwLock::new(engine)));
+
+        assert_eq!(
+            registry
+                .call(
+                    "tower_create_file",
+                    json!({ "path": "a.txt", "content": "tower" }),
+                    &crate::domain::NeverCancelled,
+                )
+                .unwrap(),
+            json!({ "created": true })
+        );
+
+        let events = replayed_events(&*recorder, &workspace_id, &subscriber_id);
+        assert_eq!(recorder.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].path, RelativePath::new("a.txt"));
+        assert_eq!(events[0].kind, EventKind::Created);
+        assert_eq!(events[0].origin, EventOrigin::TowerMutation);
+        assert_eq!(events[0].version, Some(content_hash(b"tower")));
+        let external = crate::domain::WorkspaceEventDraft::new(
+            EventKind::Updated,
+            events[0].path.clone(),
+            Some(content_hash(b"external")),
+            crate::domain::Timestamp(1),
+            EventOrigin::ExternalWatcher,
+        )
+        .unwrap();
+        assert!(recorder.record(&workspace_id, external).unwrap().is_some());
+    }
+
+    fn content_hash(content: &[u8]) -> ContentHash {
+        ContentHash::new(Sha256::digest(content).into())
+    }
+
+    fn assert_recording_failure_is_sanitized(error: WorkspaceEventServiceError) {
+        let _capture_guard = crate::test_support::STDERR_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let store = Arc::new(InMemoryWorkspaceEventStore::new());
+        let failing = Arc::new(RecordingWorkspaceEvents::failing(store.clone(), error));
+        let use_case: Arc<dyn WorkspaceEventUseCase + Send + Sync> = failing.clone();
+        let workspace_id = WorkspaceId::new("d".repeat(64)).unwrap();
+        let subscriber_id = SubscriberId::new("failure-test".to_owned()).unwrap();
+        let baseline_checkpoint = failing
+            .register_subscriber(&workspace_id, subscriber_id.clone(), None)
+            .unwrap();
+        let baseline_head = store.head_cursor(&workspace_id).unwrap();
+        let state = event_aware_state(&[], use_case, &workspace_id);
+        let mut registry = make_registry(state);
+        let mut captured_stderr = gag::BufferRedirect::stderr().expect("capture diagnostics");
+        let error = registry
+            .call(
+                "tower_create_file",
+                json!({
+                    "path": "request-content-sentinel.txt",
+                    "content": "replacement-diff credential-token backend-record-sentinel"
+                }),
+                &crate::domain::NeverCancelled,
+            )
+            .unwrap_err();
+        let mut diagnostics = String::new();
+        captured_stderr
+            .read_to_string(&mut diagnostics)
+            .expect("read captured diagnostics");
+
+        assert!(matches!(
+            &error,
+            ToolError::ExecutionFailed(message) if message == "workspace event commit failed"
+        ));
+        assert_eq!(failing.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.head_cursor(&workspace_id).unwrap(), baseline_head);
+        assert!(replayed_events(&*failing, &workspace_id, &subscriber_id).is_empty());
+        assert_eq!(
+            store
+                .checkpoint(&workspace_id, &subscriber_id)
+                .unwrap()
+                .unwrap(),
+            baseline_checkpoint
+        );
+        let rendered = format!("{error:?}");
+        for sentinel in [
+            "request-content-sentinel",
+            "replacement-diff",
+            "credential-token",
+            "backend-record-sentinel",
+            "CorruptData",
+            "ReadFailed",
+            "WriteFailed",
+            "DurabilityUncertain",
+            "Conflict",
+            "WorkspaceEventDraft",
+        ] {
+            assert!(
+                !rendered.contains(sentinel),
+                "leaked {sentinel}: {rendered}"
+            );
+            assert!(
+                !diagnostics.contains(sentinel),
+                "diagnostics leaked {sentinel}: {diagnostics}"
+            );
+        }
+    }
+
+    #[test]
+    fn mutation_event_domain_failure_returns_sanitized_commit_error() {
+        assert_recording_failure_is_sanitized(WorkspaceEventServiceError::Domain(
+            WorkspaceEventError::PathNotNormalized,
+        ));
+    }
+
+    #[test]
+    fn mutation_event_store_failures_return_sanitized_commit_error() {
+        for failure in [
+            WorkspaceEventStoreError::Conflict,
+            WorkspaceEventStoreError::CorruptData,
+            WorkspaceEventStoreError::ReadFailed,
+            WorkspaceEventStoreError::WriteFailed,
+            WorkspaceEventStoreError::DurabilityUncertain,
+        ] {
+            assert_recording_failure_is_sanitized(WorkspaceEventServiceError::Store(failure));
+        }
     }
 
     fn mutation_registry_with_spy() -> (NativeToolRegistry, WritablePortSpy, StorageWriteSpy) {
@@ -4401,6 +5286,40 @@ mod tests {
     // ── tower_reindex: reconciles additions ──────────────────────────────────
 
     #[test]
+    fn standalone_reindex_and_rename_invalidate_pending_watcher_snapshots() {
+        let state = empty_state();
+        let publisher = Arc::new(CommittedEventPublisher::new(1));
+        {
+            let mut guard = state.write().unwrap();
+            guard.configure_workspace_event_commit(Arc::clone(&publisher));
+            guard
+                .fs
+                .write(RelativePath::new("old.rs"), b"content".to_vec())
+                .unwrap();
+        }
+        let initial = publisher.capture_cut().unwrap();
+        let mut registry = make_registry(state);
+        registry
+            .call("tower_reindex", json!({}), &crate::domain::NeverCancelled)
+            .unwrap();
+        let indexed = publisher.capture_cut().unwrap();
+        assert_ne!(indexed, initial);
+
+        let result = registry
+            .call(
+                "tower_rename_path",
+                json!({
+                    "source": "old.rs", "destination": "new.rs",
+                    "semantic_policy": "none", "dry_run": false, "expected_versions": {}
+                }),
+                &crate::domain::NeverCancelled,
+            )
+            .unwrap();
+        assert_eq!(result["status"], "applied", "{result}");
+        assert_ne!(publisher.capture_cut().unwrap(), indexed);
+    }
+
+    #[test]
     fn reindex_picks_up_file_added_to_fs_port() {
         let state = empty_state();
 
@@ -5547,5 +6466,185 @@ mod tests {
             matches!(err, ToolError::InvalidArgs(_)),
             "non-object expected_versions must be InvalidArgs; got {err:?}"
         );
+    }
+
+    #[cfg(feature = "startup-test-hooks")]
+    #[test]
+    #[ignore = "invoked in an isolated child by mutation_milestones_fail_closed_and_signal_metadata_only"]
+    fn mutation_milestone_child_helper() {
+        use std::time::Duration;
+
+        let workspace = std::path::PathBuf::from(
+            std::env::var_os("TOWER_TEST_WORKSPACE").expect("test workspace"),
+        );
+        if let Some(start) = std::env::var_os("TOWER_TEST_START") {
+            let start = std::path::PathBuf::from(start);
+            while !start.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let stage = match std::env::var("TOWER_EVENT_STOP").unwrap().as_str() {
+            "before_append" => MutationStage::BeforeAppend,
+            "after_flush" => MutationStage::AfterFlush,
+            other => panic!("unexpected stage {other}"),
+        };
+        let timeout = Duration::from_millis(
+            std::env::var("TOWER_TEST_TIMEOUT_MS")
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
+        let result = mutation_milestone_with_timeout(stage, Some(&workspace), timeout);
+        match std::env::var("TOWER_TEST_EXPECT").unwrap().as_str() {
+            "ok" => result.unwrap(),
+            "error" => assert!(matches!(
+                result.unwrap_err(),
+                ToolError::ExecutionFailed(message) if message == "workspace event commit failed"
+            )),
+            other => panic!("unexpected expectation {other}"),
+        }
+    }
+
+    #[cfg(feature = "startup-test-hooks")]
+    #[test]
+    fn mutation_milestones_fail_closed_and_signal_metadata_only() {
+        use std::process::{Child, Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        fn spawn(
+            workspace: &std::path::Path,
+            control: &std::path::Path,
+            selector: &str,
+            timeout_ms: u64,
+            expectation: &str,
+            start: Option<&std::path::Path>,
+        ) -> Child {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .arg("--exact")
+                .arg("adapters::mcp::native_tools::tests::mutation_milestone_child_helper")
+                .arg("--ignored")
+                .env("TOWER_EVENT_CONTROL_DIR", control)
+                .env("TOWER_EVENT_STOP", selector)
+                .env("TOWER_TEST_WORKSPACE", workspace)
+                .env("TOWER_TEST_TIMEOUT_MS", timeout_ms.to_string())
+                .env("TOWER_TEST_EXPECT", expectation)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(start) = start {
+                command.env("TOWER_TEST_START", start);
+            }
+            command.spawn().unwrap()
+        }
+
+        fn wait_for(path: &std::path::Path) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !path.exists() {
+                assert!(Instant::now() < deadline, "timed out waiting for {path:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn finish(child: Child) {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "child failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+
+        let before = tempfile::tempdir().unwrap();
+        let mut child = spawn(
+            workspace.path(),
+            before.path(),
+            "before_append",
+            5_000,
+            "ok",
+            None,
+        );
+        let stage = before.path().join("stage");
+        wait_for(&stage);
+        assert_eq!(std::fs::read(&stage).unwrap(), b"before_append");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "release must be blocking"
+        );
+        std::fs::write(before.path().join("release"), b"").unwrap();
+        finish(child);
+        assert_eq!(
+            std::fs::read_dir(before.path()).unwrap().count(),
+            2,
+            "only metadata-only stage and release files may remain"
+        );
+
+        let after = tempfile::tempdir().unwrap();
+        finish(spawn(
+            workspace.path(),
+            after.path(),
+            "after_flush",
+            5_000,
+            "ok",
+            None,
+        ));
+        assert_eq!(
+            std::fs::read(after.path().join("stage")).unwrap(),
+            b"after_flush"
+        );
+
+        let inside = workspace.path().join("control");
+        std::fs::create_dir(&inside).unwrap();
+        finish(spawn(
+            workspace.path(),
+            &inside,
+            "after_flush",
+            5_000,
+            "error",
+            None,
+        ));
+        assert!(!inside.join("stage").exists());
+
+        let non_fresh = tempfile::tempdir().unwrap();
+        std::fs::write(non_fresh.path().join("unexpected"), b"metadata").unwrap();
+        finish(spawn(
+            workspace.path(),
+            non_fresh.path(),
+            "after_flush",
+            5_000,
+            "error",
+            None,
+        ));
+        assert!(!non_fresh.path().join("stage").exists());
+
+        let timed_out = tempfile::tempdir().unwrap();
+        finish(spawn(
+            workspace.path(),
+            timed_out.path(),
+            "before_append",
+            0,
+            "error",
+            None,
+        ));
+        assert_eq!(
+            std::fs::read(timed_out.path().join("stage")).unwrap(),
+            b"before_append"
+        );
+
+        let io_failure = tempfile::tempdir().unwrap();
+        let start = workspace.path().join("start-io-failure");
+        let child = spawn(
+            workspace.path(),
+            io_failure.path(),
+            "after_flush",
+            5_000,
+            "error",
+            Some(&start),
+        );
+        std::fs::remove_dir(io_failure.path()).unwrap();
+        std::fs::write(&start, b"").unwrap();
+        finish(child);
     }
 }
