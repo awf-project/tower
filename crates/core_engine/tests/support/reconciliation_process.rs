@@ -45,8 +45,7 @@ fn install_slow_start_extension_from(workspace: &Path, binary: &Path) {
     fs::write(extension_dir.join("extension.toml"), manifest).expect("write slow-start manifest");
 }
 
-#[test]
-fn sidecar_ownership_remains_observable_after_process_exit() {
+pub(crate) fn assert_sidecar_ownership_after_process_exit() {
     let mut harness = ReconciliationProcessHarness::new(SlowStartInitializeConfiguration::Fail);
     fs::create_dir_all(harness.workspace.path().join(".tower"))
         .expect("create fixture log directory");

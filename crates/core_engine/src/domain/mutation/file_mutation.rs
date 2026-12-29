@@ -1698,7 +1698,7 @@ fn splice_text_edits(text: &str, applied: &[PlannedTextEdit]) -> String {
     spliced
 }
 
-fn committed_content_metadata(content: &[u8]) -> FileMetadata {
+pub(crate) fn committed_content_metadata(content: &[u8]) -> FileMetadata {
     use sha2::{Digest, Sha256};
     FileMetadata {
         size: content.len() as u64,

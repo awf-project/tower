@@ -50,11 +50,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::adapters::daemon::publication::{
+    WorkspaceEventRecordingContext, snapshot_changes_to_workspace_event_drafts,
+};
 use crate::adapters::fs::WorkspacePathExclusion;
 use crate::adapters::fs::scan::{self, ReconciliationReport, ScanError, TOWERIGNORE_FILE_NAME};
 use crate::adapters::watcher::{
     RenameCoordinationError, RenameCoordinator, RenameEventDisposition,
 };
+use crate::adapters::workspace_event::SystemClock;
 use crate::domain::index::InvertedIndex;
 use crate::domain::mutation::is_tmp_artifact;
 use crate::domain::token::tokenize;
@@ -62,7 +66,7 @@ use crate::domain::virtual_file::{FileMetadata, RelativePath, Timestamp};
 use crate::domain::workspace::ProjectWorkspace;
 use crate::ports::{
     DocumentSyncPort, ExtensionHostPort, NoOpDocumentSync, PathExclusionDecision,
-    PathExclusionPort, StoragePort,
+    PathExclusionPort, StoragePort, WorkspaceEventClockPort,
 };
 
 /// Disk reads a create of a tracked path retries when newer commits keep
@@ -97,6 +101,7 @@ pub enum WatchEvent {
 /// directly by calling [`EventProcessor::process_event`] with synthetic events.
 pub struct EventProcessor {
     publication: Option<Arc<crate::adapters::daemon::CommittedEventPublisher>>,
+    recording: Option<WorkspaceEventRecordingContext>,
     staged_delta: Arc<Mutex<Option<crate::ports::storage::ReconciliationDelta>>>,
     /// Absolute workspace root; events outside it are silently ignored (UN1/AC5).
     root: PathBuf,
@@ -157,6 +162,7 @@ impl EventProcessor {
         ));
         Self {
             publication: None,
+            recording: None,
             staged_delta,
             root,
             workspace,
@@ -212,24 +218,23 @@ impl EventProcessor {
             .unwrap_or(false)
     }
 
-    /// Process a single [`WatchEvent`].
-    ///
-    /// - Paths outside `root` are silently ignored (UN1/AC5).
-    /// - Lock acquisition order: workspace → index (anti-deadlock invariant).
-    /// - Storage I/O occurs **outside** the write lock (ST1 — short critical
-    ///   sections).
-    /// - `on_file_changed` is broadcast **after** the VFS update commits (OP1).
-    ///
-    /// Errors from storage are returned but do not corrupt the in-memory state
-    /// (the domain mutation has already committed).
     pub(crate) fn with_publication(
         mut self,
         publication: Option<Arc<crate::adapters::daemon::CommittedEventPublisher>>,
     ) -> Self {
+        self.recording = publication
+            .as_ref()
+            .and_then(|publisher| publisher.workspace_event_recording());
         self.publication = publication;
         self
     }
 
+    /// Process one watcher event, ignoring paths outside the workspace.
+    ///
+    /// The publication path stages changes before taking the workspace and index
+    /// write locks, in that order. It holds both locks while persisting the delta
+    /// and journal, swapping the staged state and enqueueing the committed events.
+    /// Direct extension callbacks run after the locks and commit gate are released.
     pub fn process_event(&mut self, event: WatchEvent) -> Result<(), crate::ports::PortError> {
         // Events from ancestor watches outside the workspace need no staging or
         // index copies; watch refresh and reconciliation run before this call.
@@ -299,8 +304,8 @@ impl EventProcessor {
                 let index = self.index.read().unwrap_or_else(|p| p.into_inner());
                 (workspace.snapshot(), index.clone())
             };
-            let staged_workspace =
-                ProjectWorkspace::from_snapshot(snapshot).expect("valid live workspace snapshot");
+            let staged_workspace = ProjectWorkspace::from_snapshot(snapshot.clone())
+                .expect("valid live workspace snapshot");
             #[cfg(test)]
             {
                 self.stagings += 1;
@@ -340,6 +345,11 @@ impl EventProcessor {
                 crate::ports::PortError::WriteFailed("commit publication unavailable".to_owned())
             })?;
             result?;
+            let committed_events = callbacks.take();
+            let after = staged_workspace
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .snapshot();
             // Only the existing atomic durable delta, state swap and enqueue retain
             // the gate. Publisher metrics measure this unavoidable commit scope.
             let mut workspace = self.workspace.write().unwrap_or_else(|p| p.into_inner());
@@ -348,14 +358,64 @@ impl EventProcessor {
             if !delta.is_empty() {
                 self.storage.apply_reconciliation_delta(&delta)?;
             }
+            self.record_workspace_events(&snapshot, &after, &committed_events)?;
             *workspace =
                 std::mem::take(&mut *staged_workspace.write().unwrap_or_else(|p| p.into_inner()));
             *index = std::mem::take(&mut *staged_index.write().unwrap_or_else(|p| p.into_inner()));
-            publisher.commit_events(callbacks.take()).map_err(|_| {
+            let direct_events = if publisher.has_subscribers() {
+                Vec::new()
+            } else {
+                committed_events.clone()
+            };
+            publisher.commit_events(committed_events).map_err(|_| {
                 crate::ports::PortError::WriteFailed("commit publication unavailable".to_owned())
             })?;
+            drop(index);
+            drop(workspace);
+            drop(_commit);
+            for event in direct_events {
+                match event {
+                    crate::adapters::daemon::CommittedFileEvent::Indexed { file_id, path } => {
+                        self.extension_host.on_file_indexed(file_id, &path);
+                    }
+                    crate::adapters::daemon::CommittedFileEvent::Changed { file_id, path } => {
+                        self.extension_host.on_file_changed(file_id, &path);
+                    }
+                    crate::adapters::daemon::CommittedFileEvent::Deleted { path } => {
+                        self.extension_host.on_file_deleted(&path);
+                    }
+                }
+            }
             return Ok(());
         }
+    }
+
+    fn record_workspace_events(
+        &self,
+        before: &crate::domain::WorkspaceSnapshot,
+        after: &crate::domain::WorkspaceSnapshot,
+        events: &[crate::adapters::daemon::CommittedFileEvent],
+    ) -> Result<(), crate::ports::PortError> {
+        let Some(context) = &self.recording else {
+            return Ok(());
+        };
+        let commit_failed =
+            || crate::ports::PortError::WriteFailed("workspace event commit failed".to_owned());
+        let drafts = snapshot_changes_to_workspace_event_drafts(
+            before,
+            after,
+            events,
+            crate::domain::EventOrigin::ExternalWatcher,
+            SystemClock::new().now_utc(),
+        )
+        .map_err(|_| commit_failed())?;
+        for draft in drafts {
+            context
+                .use_case
+                .record(&context.workspace_id, draft)
+                .map_err(|_| commit_failed())?;
+        }
+        Ok(())
     }
 
     fn apply_event(&mut self, event: WatchEvent) -> Result<(), crate::ports::PortError> {
@@ -452,8 +512,8 @@ impl EventProcessor {
                 .unwrap_or_else(|p| p.into_inner())
                 .take()
                 .expect("active reconciliation");
-            let events =
-                crate::adapters::daemon::publication::snapshot_events(&before, &staged.snapshot());
+            let after = staged.snapshot();
+            let events = crate::adapters::daemon::publication::snapshot_events(&before, &after);
             let _commit = publisher.commit_lock();
             if publisher.capture_cut().ok() != Some(cut) {
                 continue;
@@ -471,6 +531,11 @@ impl EventProcessor {
                 .apply_reconciliation_delta(&delta)
                 .map_err(|source| ScanError::Persistence {
                     operation: "apply_reconciliation_delta",
+                    source,
+                })?;
+            self.record_workspace_events(&before, &after, &events)
+                .map_err(|source| ScanError::Persistence {
+                    operation: "workspace_event_commit",
                     source,
                 })?;
             *workspace = staged;
@@ -1245,7 +1310,9 @@ impl ExtensionHostPort for ArcBufferedEvents {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read as _;
     use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, RwLock, mpsc};
     use std::time::{Duration, Instant};
 
@@ -1324,6 +1391,158 @@ mod tests {
         Arc<RwLock<InvertedIndex>>,
     ) {
         make_processor_with_extension_host(root, Box::new(NoOpExtensionHost))
+    }
+
+    fn assert_watcher_recording_failure(error: crate::ports::WorkspaceEventServiceError) {
+        let _capture_guard = crate::test_support::STDERR_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = tempfile::tempdir().expect("create watcher fixture");
+        let path = root.path().join("source-path-sentinel.rs");
+        std::fs::write(
+            &path,
+            "draft-content-sentinel credential-token absolute-root event-serialization backend-key-value",
+        )
+        .expect("write watcher fixture");
+        let store = Arc::new(crate::adapters::workspace_event::InMemoryWorkspaceEventStore::new());
+        let failing = Arc::new(
+            crate::adapters::event_test_support::RecordingWorkspaceEvents::failing(
+                store.clone(),
+                error,
+            ),
+        );
+        let use_case: Arc<dyn crate::ports::WorkspaceEventUseCase + Send + Sync> = failing.clone();
+        let publisher = Arc::new(crate::adapters::daemon::CommittedEventPublisher::new(1));
+        let workspace_id = crate::domain::WorkspaceId::new("d".repeat(64)).unwrap();
+        let subscriber_id = crate::domain::SubscriberId::new("watcher-failure".to_owned()).unwrap();
+        crate::ports::WorkspaceEventUseCase::register_subscriber(
+            &*failing,
+            &workspace_id,
+            subscriber_id.clone(),
+            None,
+        )
+        .expect("register failure-test subscriber");
+        publisher
+            .configure_workspace_event_recording(
+                crate::adapters::daemon::publication::WorkspaceEventRecordingContext {
+                    workspace_id: workspace_id.clone(),
+                    use_case,
+                },
+            )
+            .expect("configure workspace event recording");
+        let (processor, _, _) = make_processor(root.path().to_path_buf());
+        let mut processor = processor.with_publication(Some(publisher));
+        let mut diagnostics = gag::BufferRedirect::stderr().expect("capture diagnostics");
+
+        let error = processor
+            .process_event(WatchEvent::Create(path))
+            .expect_err("workspace event recording failure must fail the watcher commit");
+        let mut captured = String::new();
+        diagnostics
+            .read_to_string(&mut captured)
+            .expect("read captured diagnostics");
+
+        assert_eq!(
+            error,
+            PortError::WriteFailed("workspace event commit failed".to_owned())
+        );
+        assert_eq!(failing.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            crate::ports::WorkspaceEventStorePort::head_cursor(&*store, &workspace_id).unwrap(),
+            None
+        );
+        assert!(matches!(
+            crate::ports::WorkspaceEventUseCase::replay(
+                &*failing,
+                &workspace_id,
+                &subscriber_id,
+                None,
+                10,
+            )
+            .expect("replay after failed watcher recording"),
+            crate::domain::ReplayOutcome::Page(page) if page.events.is_empty()
+        ));
+        let rendered = format!("{error} {error:?} {captured}");
+        for sentinel in [
+            "source-path-sentinel",
+            "draft-content-sentinel",
+            "credential-token",
+            "absolute-root",
+            "event-serialization",
+            "backend-key-value",
+        ] {
+            assert!(!rendered.contains(sentinel), "leaked sentinel: {sentinel}");
+        }
+    }
+
+    #[test]
+    fn watcher_recording_maps_domain_failure_to_sanitized_write_error() {
+        assert_watcher_recording_failure(crate::ports::WorkspaceEventServiceError::Domain(
+            crate::domain::WorkspaceEventError::PathNotNormalized,
+        ));
+    }
+
+    #[test]
+    fn watcher_recording_maps_store_failures_to_sanitized_write_error() {
+        for error in [
+            crate::ports::WorkspaceEventStoreError::Conflict,
+            crate::ports::WorkspaceEventStoreError::CorruptData,
+            crate::ports::WorkspaceEventStoreError::ReadFailed,
+            crate::ports::WorkspaceEventStoreError::WriteFailed,
+            crate::ports::WorkspaceEventStoreError::DurabilityUncertain,
+        ] {
+            assert_watcher_recording_failure(crate::ports::WorkspaceEventServiceError::Store(
+                error,
+            ));
+        }
+    }
+
+    #[test]
+    fn watcher_reconciliation_records_external_changes() {
+        let root = tempfile::tempdir().expect("create watcher reconciliation fixture");
+        std::fs::write(root.path().join("missed.rs"), "fn missed() {}\n")
+            .expect("write missed watcher change");
+        let store = Arc::new(crate::adapters::workspace_event::InMemoryWorkspaceEventStore::new());
+        let use_case: Arc<dyn crate::ports::WorkspaceEventUseCase + Send + Sync> =
+            Arc::new(crate::ports::WorkspaceEventService::new(
+                store,
+                Arc::new(crate::adapters::workspace_event::SystemClock::new()),
+                crate::domain::RetentionPolicy::new(100, 10, 3_600).unwrap(),
+            ));
+        let workspace_id = crate::domain::WorkspaceId::new("e".repeat(64)).unwrap();
+        let subscriber = crate::domain::SubscriberId::new("reconciliation".to_owned()).unwrap();
+        use_case
+            .register_subscriber(&workspace_id, subscriber.clone(), None)
+            .expect("register reconciliation subscriber");
+        let publisher = Arc::new(crate::adapters::daemon::CommittedEventPublisher::new(1));
+        publisher
+            .configure_workspace_event_recording(
+                crate::adapters::daemon::publication::WorkspaceEventRecordingContext {
+                    workspace_id: workspace_id.clone(),
+                    use_case: Arc::clone(&use_case),
+                },
+            )
+            .expect("configure reconciliation recording");
+        let (processor, _, _) = make_processor(root.path().to_path_buf());
+        let mut processor = processor.with_publication(Some(publisher));
+
+        processor
+            .reconcile_workspace()
+            .expect("reconcile missed watcher change");
+
+        let crate::domain::ReplayOutcome::Page(page) = use_case
+            .replay(&workspace_id, &subscriber, None, 10)
+            .expect("replay reconciliation event")
+        else {
+            panic!("registered reconciliation subscriber must receive a page");
+        };
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].kind, crate::domain::EventKind::Created);
+        assert_eq!(
+            page.events[0].origin,
+            crate::domain::EventOrigin::ExternalWatcher
+        );
+        assert_eq!(page.events[0].path, RelativePath::new("missed.rs"));
     }
 
     fn file_move(source: &str, destination: &str) -> PathMove {
@@ -3453,10 +3672,10 @@ mod tests {
         let id = workspace.read().unwrap().get_by_path(&path).unwrap();
         recording.changed.lock().unwrap().clear();
 
-        // An atomic save the watcher reads...
+        // An atomic save is read by the watcher first.
         std::fs::write(root.join(".service.rs.swp"), b"fn saved() {}").unwrap();
         std::fs::rename(root.join(".service.rs.swp"), &file_path).unwrap();
-        // ...then a native write commits newer content before the lock.
+        // A native write then commits newer content before the lock.
         let native_workspace = Arc::clone(&workspace);
         let native_path = file_path.clone();
         processor.before_commit = Some(Box::new(move || {

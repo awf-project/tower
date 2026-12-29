@@ -1700,6 +1700,19 @@ fn prepare_workspace_resources(
     );
     cancellation.check()?;
     let (mut storage, workspace, index) = storage_result.map_err(|_| PreparationError::Storage)?;
+    record_preparation_stage_trace(opts, "storage_open_reload");
+    let (workspace_events, event_store) = compose_workspace_events(
+        &workspace_root,
+        config,
+        &storage,
+        &publisher,
+        Arc::new(crate::adapters::workspace_event::SystemClock::new()),
+    )
+    .map_err(|error| {
+        let _ = writeln!(std::io::stderr(), "tower: {error}");
+        PreparationError::Storage
+    })?;
+    let workspace_before_reconciliation = workspace.snapshot();
     cancellation.check()?;
     instrumentation
         .record_phase(StartupPhase::StorageOpening, phase_started.elapsed())
@@ -1745,6 +1758,19 @@ fn prepare_workspace_resources(
         workspace_load
     }
     .map_err(|_| PreparationError::Reconciliation)?;
+    repair_startup_events(
+        &event_store,
+        &workspace_before_reconciliation,
+        &workspace.snapshot(),
+        &workspace_events,
+    )
+    .map_err(|error| {
+        let _ = writeln!(std::io::stderr(), "tower: {error}");
+        PreparationError::Reconciliation
+    })?;
+    // Metadata-only test evidence: this is deliberately adjacent to the real
+    // durable reconciliation, not synthesized by the test harness.
+    record_preparation_stage_trace(opts, "workspace_event_repair");
     cancellation.check()?;
     instrumentation
         .record_phase(StartupPhase::WorkspaceReconciling, phase_started.elapsed())
@@ -1776,12 +1802,15 @@ fn prepare_workspace_resources(
                 PreparationError::DependencyIndex
             })?,
     );
-    let state = Arc::new(RwLock::new(EngineState::new(
+    let mut engine_state = EngineState::new_with_workspace_events(
         workspace,
         index,
         Box::new(storage),
         Box::new(RealFs::new(&workspace_root)),
-    )));
+        Arc::clone(&workspace_events.use_case),
+    );
+    engine_state.publication = Some(Arc::clone(&publisher));
+    let state = Arc::new(RwLock::new(engine_state));
     {
         let mut state = state.write().map_err(|_| PreparationError::Storage)?;
         state.configure_dependency_index(
@@ -1789,7 +1818,6 @@ fn prepare_workspace_resources(
             config.dependencies.limits,
             dependency_snapshot,
         );
-        state.publication = Some(Arc::clone(&publisher));
     }
     inject_extension_host(&state, &ext_registry).map_err(|_| PreparationError::Storage)?;
     let (reload_coordinator, reload_runtime_state, reload_candidates, extension_catch_up) =
@@ -1811,6 +1839,7 @@ fn prepare_workspace_resources(
         Some(Arc::clone(&cancellation.cancelled)),
     )
     .map_err(|_| PreparationError::WatcherRegistration)?;
+    record_preparation_stage_trace(opts, "watcher_registration");
     readiness
         .transition_daemon(DaemonLifecycle::Starting {
             phase: StartupPhase::WatcherCatchingUp,
@@ -1821,9 +1850,11 @@ fn prepare_workspace_resources(
     let catch_up = watcher.request_catch_up();
     cancellation.check()?;
     catch_up.map_err(|_| PreparationError::WatcherCatchUp)?;
+    record_preparation_stage_trace(opts, "watcher_catch_up");
     let barrier = watcher.barrier();
     cancellation.check()?;
     barrier.map_err(|_| PreparationError::WatcherBarrier)?;
+    record_preparation_stage_trace(opts, "watcher_barrier");
     cancellation.check()?;
     instrumentation
         .record_phase(StartupPhase::WatcherCatchingUp, phase_started.elapsed())
@@ -1848,6 +1879,8 @@ fn prepare_workspace_resources(
         reload_runtime_state,
         reload_candidates,
         extension_catch_up,
+        workspace_event_use_case: Arc::clone(&workspace_events.use_case),
+        _workspace_event_publisher: publisher,
         _watcher: watcher,
     };
     Ok(WorkspacePreparation {
@@ -1923,6 +1956,7 @@ fn run_workspace_preparation(
         .map_err(|_| PreparationError::ExtensionDiscovery)?;
     let phase_started = Instant::now();
     preparation_test_barrier(cancellation, "before-extension-discovery")?;
+    record_preparation_stage_trace(opts, "extension_discovery");
     let push_rx = load_extension_registry(
         opts,
         &workspace_root,
@@ -1982,7 +2016,7 @@ fn run_workspace_preparation(
             .map_err(|_| PreparationError::ExtensionDiscovery)?;
     }
     let _ = readiness.close_discovery();
-    record_preparation_stage_trace(opts);
+    record_authoritative_preparation_stage_trace(opts);
     Ok(prepared)
 }
 
@@ -2390,7 +2424,30 @@ fn injected_preparation_failure() -> Option<PreparationError> {
     }
 }
 
-fn record_preparation_stage_trace(opts: &GlobalOpts) {
+fn record_preparation_stage_trace(opts: &GlobalOpts, stage: &str) {
+    if env::var_os("TOWER_TEST_STAGE_TRACE_CHILD").is_none() {
+        return;
+    }
+    let Some(path) = env::var_os("TOWER_TEST_PREPARATION_STAGE_TRACE") else {
+        return;
+    };
+    if env::var_os("TOWER_TEST_WORKSPACE").as_deref()
+        != opts.workspace_dir.as_deref().map(Path::as_os_str)
+    {
+        return;
+    }
+    let mut stages: Vec<String> = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    stages.push(stage.to_owned());
+    let _ = std::fs::write(path, serde_json::to_vec(&stages).unwrap_or_default());
+}
+
+fn record_authoritative_preparation_stage_trace(opts: &GlobalOpts) {
+    if env::var_os("TOWER_TEST_STAGE_TRACE_CHILD").is_some() {
+        return;
+    }
     let Some(path) = env::var_os("TOWER_TEST_PREPARATION_STAGE_TRACE") else {
         return;
     };
@@ -2571,8 +2628,209 @@ pub struct EngineHandle {
     reload_runtime_state: Arc<ReloadRuntimeState>,
     reload_candidates: Arc<DaemonReloadCandidates>,
     extension_catch_up: Arc<ExtensionCatchUpCoordinator>,
+    workspace_event_use_case: Arc<dyn crate::ports::WorkspaceEventUseCase + Send + Sync>,
+    _workspace_event_publisher: Arc<CommittedEventPublisher>,
     /// Kept alive: dropping the watcher stops live sync.
     pub _watcher: NotifyWatcherAdapter,
+}
+
+impl EngineHandle {
+    pub fn workspace_event_use_case(
+        &self,
+    ) -> Arc<dyn crate::ports::WorkspaceEventUseCase + Send + Sync> {
+        Arc::clone(&self.workspace_event_use_case)
+    }
+}
+
+struct WorkspaceEventComposition {
+    workspace_id: crate::domain::WorkspaceId,
+    store: Arc<dyn crate::ports::WorkspaceEventStorePort + Send + Sync>,
+    use_case: Arc<dyn crate::ports::WorkspaceEventUseCase + Send + Sync>,
+    clock: Arc<dyn crate::ports::WorkspaceEventClockPort + Send + Sync>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WorkspaceEventCompositionError {
+    Configuration,
+    WorkspaceIdentity,
+    Store,
+    Publication,
+}
+
+impl std::fmt::Display for WorkspaceEventCompositionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let class = match self {
+            Self::Configuration => "configuration",
+            Self::WorkspaceIdentity => "workspace_identity",
+            Self::Store => "store",
+            Self::Publication => "publication",
+        };
+        write!(formatter, "workspace event composition failed: {class}")
+    }
+}
+
+fn compose_workspace_events(
+    workspace_root: &Path,
+    config: &TowerConfig,
+    storage: &SledStorageAdapter,
+    publisher: &Arc<CommittedEventPublisher>,
+    clock: Arc<dyn crate::ports::WorkspaceEventClockPort + Send + Sync>,
+) -> Result<
+    (
+        WorkspaceEventComposition,
+        Arc<crate::adapters::workspace_event::SledWorkspaceEventStore>,
+    ),
+    WorkspaceEventCompositionError,
+> {
+    let policy = config
+        .workspace_events
+        .retention_policy()
+        .map_err(|_| WorkspaceEventCompositionError::Configuration)?;
+    let canonical = std::fs::canonicalize(workspace_root)
+        .map_err(|_| WorkspaceEventCompositionError::WorkspaceIdentity)?;
+    let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    let workspace_id =
+        crate::domain::WorkspaceId::new(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+            .map_err(|_| WorkspaceEventCompositionError::WorkspaceIdentity)?;
+    let concrete_store = Arc::new(
+        crate::adapters::workspace_event::SledWorkspaceEventStore::new(storage.shared_database())
+            .map_err(|_| WorkspaceEventCompositionError::Store)?,
+    );
+    let store: Arc<dyn crate::ports::WorkspaceEventStorePort + Send + Sync> =
+        concrete_store.clone();
+    let use_case: Arc<dyn crate::ports::WorkspaceEventUseCase + Send + Sync> =
+        Arc::new(crate::ports::WorkspaceEventService::with_atomic_admission(
+            concrete_store.clone(),
+            Arc::clone(&clock),
+            policy,
+        ));
+    publisher
+        .configure_workspace_event_recording(
+            crate::adapters::daemon::publication::WorkspaceEventRecordingContext {
+                workspace_id: workspace_id.clone(),
+                use_case: Arc::clone(&use_case),
+            },
+        )
+        .map_err(|_| WorkspaceEventCompositionError::Publication)?;
+    Ok((
+        WorkspaceEventComposition {
+            workspace_id,
+            store,
+            use_case,
+            clock,
+        },
+        concrete_store,
+    ))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WorkspaceEventRepairError {
+    Domain,
+    Store,
+}
+
+impl std::fmt::Display for WorkspaceEventRepairError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let class = match self {
+            Self::Domain => "domain",
+            Self::Store => "store",
+        };
+        write!(formatter, "workspace event startup repair failed: {class}")
+    }
+}
+
+fn repair_startup_events(
+    store: &crate::adapters::workspace_event::SledWorkspaceEventStore,
+    before: &crate::domain::WorkspaceSnapshot,
+    after: &crate::domain::WorkspaceSnapshot,
+    composition: &WorkspaceEventComposition,
+) -> Result<(), WorkspaceEventRepairError> {
+    repair_workspace_events(before, after, composition)?;
+    // A durable deletion can predate both snapshots. The latest-path projection
+    // survives pruning and still identifies the missing journal entry.
+    let live_paths = store
+        .live_paths(&composition.workspace_id)
+        .map_err(|_| WorkspaceEventRepairError::Store)?;
+    let current: std::collections::BTreeSet<_> =
+        after.files.iter().map(|file| &file.path).collect();
+    let missing = live_paths
+        .into_iter()
+        .filter(|path| !current.contains(path))
+        .map(|path| crate::adapters::daemon::publication::CommittedFileEvent::Deleted { path })
+        .collect::<Vec<_>>();
+    record_startup_changes(before, after, composition, &missing)
+}
+
+fn repair_workspace_events(
+    before: &crate::domain::WorkspaceSnapshot,
+    after: &crate::domain::WorkspaceSnapshot,
+    composition: &WorkspaceEventComposition,
+) -> Result<(), WorkspaceEventRepairError> {
+    use crate::adapters::daemon::publication::CommittedFileEvent;
+    use crate::domain::EventKind;
+
+    let mut changes = Vec::new();
+    for file in &after.files {
+        let latest = composition
+            .store
+            .latest_path_state(&composition.workspace_id, &file.path)
+            .map_err(|_| WorkspaceEventRepairError::Store)?;
+        let change = match latest {
+            Some(latest) if latest.kind != EventKind::Deleted => {
+                if latest.version.is_some() && latest.version == file.content_hash {
+                    continue;
+                }
+                CommittedFileEvent::Changed {
+                    file_id: file.id,
+                    path: file.path.clone(),
+                }
+            }
+            _ => CommittedFileEvent::Indexed {
+                file_id: file.id,
+                path: file.path.clone(),
+            },
+        };
+        changes.push(change);
+    }
+    for file in &before.files {
+        if after.files.iter().any(|current| current.path == file.path) {
+            continue;
+        }
+        let latest = composition
+            .store
+            .latest_path_state(&composition.workspace_id, &file.path)
+            .map_err(|_| WorkspaceEventRepairError::Store)?;
+        if latest.is_some_and(|latest| latest.kind == EventKind::Deleted) {
+            continue;
+        }
+        changes.push(CommittedFileEvent::Deleted {
+            path: file.path.clone(),
+        });
+    }
+    record_startup_changes(before, after, composition, &changes)
+}
+
+fn record_startup_changes(
+    before: &crate::domain::WorkspaceSnapshot,
+    after: &crate::domain::WorkspaceSnapshot,
+    composition: &WorkspaceEventComposition,
+    changes: &[crate::adapters::daemon::publication::CommittedFileEvent],
+) -> Result<(), WorkspaceEventRepairError> {
+    let drafts = crate::adapters::daemon::publication::snapshot_changes_to_workspace_event_drafts(
+        before,
+        after,
+        changes,
+        crate::domain::EventOrigin::StartupReconciliation,
+        composition.clock.now_utc(),
+    )
+    .map_err(|_| WorkspaceEventRepairError::Domain)?;
+    for draft in drafts {
+        composition
+            .use_case
+            .record(&composition.workspace_id, draft)
+            .map_err(|_| WorkspaceEventRepairError::Store)?;
+    }
+    Ok(())
 }
 
 fn open_storage(
@@ -2580,10 +2838,10 @@ fn open_storage(
 ) -> Result<(SledStorageAdapter, ProjectWorkspace, InvertedIndex), String> {
     let db_path = workspace_root.join(".tower").join("db");
     std::fs::create_dir_all(&db_path)
-        .map_err(|e| format!("failed to create db dir {}: {e}", db_path.display()))?;
+        .map_err(|_| "workspace storage directory creation failed: io".to_owned())?;
 
     SledStorageAdapter::open(&db_path)
-        .map_err(|e| format!("failed to open sled database at {}: {e}", db_path.display()))
+        .map_err(|_| "workspace storage open failed: storage".to_owned())
 }
 
 struct WorkspaceLoadResult {
@@ -2610,18 +2868,6 @@ impl WorkspaceLoadError {
             Self::Reconciliation(ScanError::ContentRead { .. }) => "content_read",
             Self::Reconciliation(ScanError::Persistence { operation, .. }) => operation,
             Self::Watcher { operation, .. } => operation,
-        }
-    }
-
-    fn path(&self) -> Option<&Path> {
-        match self {
-            Self::Reconciliation(
-                ScanError::Enumeration { path, .. }
-                | ScanError::Metadata { path, .. }
-                | ScanError::ContentRead { path, .. },
-            ) => Some(path),
-            Self::Reconciliation(ScanError::MarkerRead { .. } | ScanError::Persistence { .. })
-            | Self::Watcher { .. } => None,
         }
     }
 
@@ -2665,9 +2911,6 @@ impl std::fmt::Display for WorkspaceLoadError {
             "tower: workspace reconciliation failed during {}",
             self.operation()
         )?;
-        if let Some(path) = self.path() {
-            write!(formatter, " at {}", path.display())?;
-        }
         write!(formatter, ": {}", self.redacted_reason())
     }
 }
@@ -3002,14 +3245,9 @@ Err(error)=>delivery_error=Some(error),
         .declared_tools()
         .len();
     if ext_tool_count > 0 {
-        let scopes: Vec<String> = extension_dirs
-            .iter()
-            .map(|d| d.display().to_string())
-            .collect();
         let _ = writeln!(
             std::io::stderr(),
-            "tower: loaded {ext_tool_count} extension tool(s) from [{}]",
-            scopes.join(", ")
+            "tower: loaded {ext_tool_count} extension tool(s)"
         );
     }
     Ok(push_rx)
@@ -3247,11 +3485,7 @@ fn start_watcher(
         publication,
     )?;
 
-    let _ = writeln!(
-        std::io::stderr(),
-        "tower: filesystem watcher active on {}",
-        workspace_root.display()
-    );
+    let _ = writeln!(std::io::stderr(), "tower: filesystem watcher active");
     Ok(watcher)
 }
 
@@ -3296,9 +3530,18 @@ fn replay_initial_index_to_extensions(
 ///
 /// The `tower_config` is passed in ready-to-use; callers are responsible for
 /// loading it via `config::load` before calling this function.
-pub fn build_engine(
+pub fn build_engine(opts: &GlobalOpts, tower_config: TowerConfig) -> Result<EngineHandle, String> {
+    build_engine_with_clock(
+        opts,
+        tower_config,
+        Arc::new(crate::adapters::workspace_event::SystemClock::new()),
+    )
+}
+
+fn build_engine_with_clock(
     opts: &GlobalOpts,
     mut tower_config: TowerConfig,
+    clock: Arc<dyn crate::ports::WorkspaceEventClockPort + Send + Sync>,
 ) -> Result<EngineHandle, String> {
     let workspace_root = resolve_workspace_root(opts);
     let (agent_memory_storage, agent_memory_init) =
@@ -3316,6 +3559,12 @@ pub fn build_engine(
     let startup_test_hooks = StartupTestHooks::for_workspace(&workspace_root);
     emit_lsp_startup_diagnostics(&tower_config, &workspace_root);
     let (mut storage, workspace, index) = open_storage(&workspace_root)?;
+    record_preparation_stage_trace(opts, "storage_open_reload");
+    let publisher = Arc::new(CommittedEventPublisher::new(0));
+    let (workspace_events, event_store) =
+        compose_workspace_events(&workspace_root, &tower_config, &storage, &publisher, clock)
+            .map_err(|error| error.to_string())?;
+    let workspace_before_reconciliation = workspace.snapshot();
     #[cfg(feature = "startup-test-hooks")]
     let rewrite_counter = storage.reconciliation_rewrite_counter();
     #[cfg(feature = "startup-test-hooks")]
@@ -3337,7 +3586,15 @@ pub fn build_engine(
             #[cfg(feature = "startup-test-hooks")]
             &startup_test_hooks,
         )
-        .map_err(|error| format!("{error} at {}", workspace_root.display()))?;
+        .map_err(|error| error.to_string())?;
+        repair_startup_events(
+            &event_store,
+            &workspace_before_reconciliation,
+            &workspace.snapshot(),
+            &workspace_events,
+        )
+        .map_err(|error| error.to_string())?;
+        record_preparation_stage_trace(opts, "workspace_event_repair");
         let _ = writeln!(
             std::io::stderr(),
             "tower: reconciled index — {} added, {} removed, {} unchanged",
@@ -3346,12 +3603,15 @@ pub fn build_engine(
             reconciliation.unchanged
         );
         let storage_for_watcher = storage.try_clone();
-        let state = Arc::new(RwLock::new(EngineState::new(
+        let mut engine_state = EngineState::new_with_workspace_events(
             workspace,
             index,
             Box::new(storage),
             Box::new(RealFs::new(&workspace_root)),
-        )));
+            Arc::clone(&workspace_events.use_case),
+        );
+        engine_state.publication = Some(Arc::clone(&publisher));
+        let state = Arc::new(RwLock::new(engine_state));
         inject_extension_host(&state, &ext_registry)?;
         let rename_coordinator = Arc::new(RenameCoordinator::default());
         let watcher = start_watcher(
@@ -3368,6 +3628,7 @@ pub fn build_engine(
             source,
         })
         .map_err(|error| error.to_string())?;
+        record_preparation_stage_trace(opts, "watcher_registration");
         watcher
             .request_catch_up()
             .map_err(|source| WorkspaceLoadError::Watcher {
@@ -3375,6 +3636,7 @@ pub fn build_engine(
                 source,
             })
             .map_err(|error| error.to_string())?;
+        record_preparation_stage_trace(opts, "watcher_catch_up");
         watcher
             .barrier()
             .map_err(|source| WorkspaceLoadError::Watcher {
@@ -3382,6 +3644,14 @@ pub fn build_engine(
                 source,
             })
             .map_err(|error| error.to_string())?;
+        record_preparation_stage_trace(opts, "watcher_barrier");
+        {
+            let mut engine = state
+                .write()
+                .map_err(|_| "engine state lock poisoned".to_owned())?;
+            engine.configure_workspace_event_commit(Arc::clone(&publisher));
+            engine.publication = None;
+        }
         Ok((state, watcher, rename_coordinator))
     };
     #[cfg(feature = "startup-test-hooks")]
@@ -3408,6 +3678,7 @@ pub fn build_engine(
         );
         emit_reconciliation_metrics(reconciliation_metrics);
     }
+    record_preparation_stage_trace(opts, "extension_discovery");
     let push_rx = load_extension_registry(
         opts,
         &workspace_root,
@@ -3435,8 +3706,19 @@ pub fn build_engine(
         reload_runtime_state,
         reload_candidates,
         extension_catch_up,
+        workspace_event_use_case: Arc::clone(&workspace_events.use_case),
+        _workspace_event_publisher: publisher,
         _watcher,
     })
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub fn build_engine_with_event_clock(
+    opts: &GlobalOpts,
+    tower_config: TowerConfig,
+    clock: Arc<dyn crate::ports::WorkspaceEventClockPort + Send + Sync>,
+) -> Result<EngineHandle, String> {
+    build_engine_with_clock(opts, tower_config, clock)
 }
 
 fn emit_lsp_startup_diagnostics(tower_config: &TowerConfig, workspace_root: &Path) {
@@ -3487,7 +3769,464 @@ mod tests {
     use crate::adapters::extension::host_deps::{HostDeps, UnsupportedApplyEditsHost};
     use crate::adapters::formatter::NoOpFormatQueue;
     use crate::adapters::{InMemoryAstIndex, InMemoryFs};
+    use crate::domain::{ReplayOutcome, SubscriberId, Timestamp, WorkspaceId};
+    use crate::ports::{WorkspaceEventClockPort, WorkspaceEventStorePort};
     use tempfile::TempDir;
+
+    #[derive(Debug)]
+    struct FixedWorkspaceEventClock(Timestamp);
+
+    impl WorkspaceEventClockPort for FixedWorkspaceEventClock {
+        fn now_utc(&self) -> Timestamp {
+            self.0
+        }
+    }
+
+    fn event_test_options(workspace: &TempDir) -> GlobalOpts {
+        let extensions = workspace.path().join("extensions");
+        std::fs::create_dir_all(&extensions).expect("create empty extension directory");
+        GlobalOpts {
+            workspace_dir: Some(workspace.path().to_path_buf()),
+            extensions_dir: Some(extensions),
+        }
+    }
+
+    fn event_test_config(max_retained_events: u64) -> TowerConfig {
+        toml::from_str(&format!(
+            "[workspace_events]\nmax_retained_events = {max_retained_events}\nmax_subscribers = 7\nsubscriber_inactivity_secs = 900\n"
+        ))
+        .expect("parse non-default workspace event policy")
+    }
+
+    fn workspace_id_for(root: &Path) -> WorkspaceId {
+        let canonical = std::fs::canonicalize(root).expect("canonicalize workspace");
+        let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+        WorkspaceId::new(digest.iter().map(|byte| format!("{byte:02x}")).collect()).unwrap()
+    }
+
+    fn replay_all(
+        use_case: &dyn crate::ports::WorkspaceEventUseCase,
+        workspace_id: &WorkspaceId,
+        subscriber: &str,
+    ) -> Vec<crate::domain::WorkspaceEvent> {
+        let subscriber = SubscriberId::new(subscriber.to_owned()).unwrap();
+        use_case
+            .register_subscriber(workspace_id, subscriber.clone(), None)
+            .expect("register subscriber");
+        match use_case
+            .replay(workspace_id, &subscriber, None, 100)
+            .expect("replay workspace events")
+        {
+            ReplayOutcome::Page(page) => page.events,
+            ReplayOutcome::Gap(gap) => match use_case
+                .replay_from_recovery(workspace_id, &subscriber, gap.recovery_cursor, 100)
+                .expect("recover retained workspace events")
+            {
+                ReplayOutcome::Page(page) => page.events,
+                ReplayOutcome::Gap(_) => panic!("recovery cursor must remain available"),
+            },
+        }
+    }
+
+    #[test]
+    fn startup_repair_precedes_extension_discovery_and_watcher_activation() {
+        if std::env::var_os("TOWER_TEST_STAGE_TRACE_CHILD").is_some() {
+            let workspace = std::env::var_os("TOWER_TEST_WORKSPACE")
+                .map(PathBuf::from)
+                .expect("stage trace child workspace");
+            let opts = GlobalOpts {
+                workspace_dir: Some(workspace),
+                extensions_dir: None,
+            };
+            // Exercise the normal root and the prepared-startup root. Stage
+            // markers are emitted by their real operations, never by this child.
+            let engine =
+                build_engine(&opts, event_test_config(17)).expect("build normal composition root");
+            drop(engine);
+            let owner = WorkspaceDaemonOwner::acquire(
+                opts.workspace_dir.as_deref().expect("child workspace root"),
+            )
+            .expect("acquire prepared-startup owner");
+            let context = Arc::new(
+                build_early_context(&opts, event_test_config(17), &owner)
+                    .expect("build prepared-startup context"),
+            );
+            let preparation =
+                start_workspace_preparation(context).expect("start prepared composition root");
+            let prepared = preparation
+                .join()
+                .expect("complete prepared composition root");
+            drop(prepared);
+            return;
+        }
+        let workspace = TempDir::new().expect("create workspace");
+        let trace = workspace.path().join("startup-stages.json");
+        let _opts = event_test_options(&workspace);
+        let status = std::process::Command::new(std::env::current_exe().expect("locate test binary"))
+            .arg("--exact")
+            .arg(
+                "adapters::daemon::engine::tests::startup_repair_precedes_extension_discovery_and_watcher_activation",
+            )
+            .arg("--nocapture")
+            .env("TOWER_TEST_STAGE_TRACE_CHILD", "1")
+            .env("TOWER_TEST_WORKSPACE", workspace.path())
+            .env("TOWER_TEST_PREPARATION_STAGE_TRACE", &trace)
+            .status()
+            .expect("run isolated stage trace child");
+        assert!(status.success(), "stage trace child must succeed");
+        let stages: Vec<String> = serde_json::from_slice(
+            &std::fs::read(trace).expect("read metadata-only startup stage trace"),
+        )
+        .expect("decode startup stage trace");
+        let expected = [
+            "storage_open_reload",
+            "workspace_event_repair",
+            "watcher_registration",
+            "watcher_catch_up",
+            "watcher_barrier",
+            "extension_discovery",
+        ];
+        assert_eq!(
+            stages.len(),
+            expected.len() * 2,
+            "both composition roots must emit their complete stage trace"
+        );
+        for root_stages in stages.chunks_exact(expected.len()) {
+            assert_eq!(root_stages, expected, "real startup stage order");
+            let position = |stage: &str| {
+                root_stages
+                    .iter()
+                    .position(|candidate| candidate == stage)
+                    .unwrap_or_else(|| panic!("missing startup stage {stage}"))
+            };
+            let repair = position("workspace_event_repair");
+            for later in [
+                "extension_discovery",
+                "watcher_registration",
+                "watcher_catch_up",
+                "watcher_barrier",
+            ] {
+                assert!(repair < position(later), "repair must precede {later}");
+            }
+        }
+    }
+
+    #[test]
+    fn startup_repair_skips_unchanged_and_pruned_paths() {
+        let workspace = TempDir::new().expect("create workspace");
+        std::fs::write(workspace.path().join("first.rs"), "first").unwrap();
+        let opts = event_test_options(&workspace);
+        let workspace_id = workspace_id_for(workspace.path());
+
+        let first = build_engine_with_event_clock(
+            &opts,
+            event_test_config(1),
+            Arc::new(FixedWorkspaceEventClock(Timestamp(10))),
+        )
+        .expect("build initial engine");
+        let events = replay_all(
+            &*first.workspace_event_use_case(),
+            &workspace_id,
+            "first-open",
+        );
+        assert_eq!(events.len(), 1);
+        let unchanged_projection = first
+            .state
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .workspace
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .snapshot();
+        let repair_store: Arc<dyn crate::ports::WorkspaceEventStorePort + Send + Sync> =
+            Arc::new(crate::adapters::workspace_event::InMemoryWorkspaceEventStore::new());
+        let repair_clock: Arc<dyn WorkspaceEventClockPort + Send + Sync> =
+            Arc::new(FixedWorkspaceEventClock(Timestamp(15)));
+        let repair_use_case: Arc<dyn crate::ports::WorkspaceEventUseCase + Send + Sync> =
+            Arc::new(crate::ports::WorkspaceEventService::new(
+                Arc::clone(&repair_store),
+                Arc::clone(&repair_clock),
+                crate::domain::RetentionPolicy::new(10, 7, 900).unwrap(),
+            ));
+        let repair_composition = WorkspaceEventComposition {
+            workspace_id: workspace_id.clone(),
+            store: repair_store,
+            use_case: Arc::clone(&repair_use_case),
+            clock: repair_clock,
+        };
+        repair_workspace_events(
+            &unchanged_projection,
+            &unchanged_projection,
+            &repair_composition,
+        )
+        .expect("repair unchanged durable projection without a journal entry");
+        let repaired = replay_all(
+            &*repair_use_case,
+            &workspace_id,
+            "unchanged-projection-repair",
+        );
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(repaired[0].kind, crate::domain::EventKind::Created);
+        assert_eq!(
+            repaired[0].origin,
+            crate::domain::EventOrigin::StartupReconciliation
+        );
+        drop(first);
+
+        std::fs::write(workspace.path().join("second.rs"), "second").unwrap();
+        let second = build_engine_with_event_clock(
+            &opts,
+            event_test_config(1),
+            Arc::new(FixedWorkspaceEventClock(Timestamp(20))),
+        )
+        .expect("reopen after a second durable change");
+        let use_case = second.workspace_event_use_case();
+        let events = replay_all(&*use_case, &workspace_id, "second-open");
+        assert_eq!(events.len(), 2);
+        use_case
+            .run_retention(&workspace_id)
+            .expect("prune old event while retaining latest-path state");
+        drop(use_case);
+        drop(second);
+
+        let reopened = build_engine_with_event_clock(
+            &opts,
+            event_test_config(1),
+            Arc::new(FixedWorkspaceEventClock(Timestamp(30))),
+        )
+        .expect("reopen unchanged workspace");
+        let events = replay_all(
+            &*reopened.workspace_event_use_case(),
+            &workspace_id,
+            "third-open",
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].path.as_str(), "second.rs");
+        assert_eq!(
+            events[0].cursor,
+            crate::domain::EventCursor::new(2).unwrap()
+        );
+    }
+
+    #[test]
+    fn startup_repairs_a_flushed_deletion_missing_from_both_snapshots_once() {
+        use crate::ports::StoragePort;
+        let workspace = TempDir::new().unwrap();
+        let path = workspace.path().join("removed.rs");
+        std::fs::write(&path, "content").unwrap();
+        let opts = event_test_options(&workspace);
+        let id = workspace_id_for(workspace.path());
+        let open = || build_engine(&opts, event_test_config(1)).unwrap();
+        let engine = open();
+        assert_eq!(
+            replay_all(&*engine.workspace_event_use_case(), &id, "before").len(),
+            1
+        );
+        drop(engine);
+
+        // Model termination after the VFS deletion is durable, before journal append.
+        let (mut storage, projection, _) =
+            SledStorageAdapter::open(&workspace.path().join(".tower/db")).unwrap();
+        let file = projection
+            .get_by_path(&crate::domain::RelativePath::new("removed.rs"))
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        storage.delete(file).unwrap();
+        storage.shared_database().flush().unwrap();
+        drop(storage);
+        for _ in 0..2 {
+            let engine = open();
+            let events = replay_all(&*engine.workspace_event_use_case(), &id, "after");
+            assert_eq!(events.len(), 2);
+            let deletion = &events[1];
+            assert_eq!(deletion.kind, crate::domain::EventKind::Deleted);
+            assert_eq!(
+                deletion.origin,
+                crate::domain::EventOrigin::StartupReconciliation
+            );
+            assert!(deletion.path.as_str() == "removed.rs");
+            assert_eq!(deletion.version, None);
+        }
+    }
+
+    #[test]
+    fn workspace_event_composition_reuses_database_and_parsed_policy() {
+        const ROOT_SENTINEL: &str = "ROOT_SENTINEL_DO_NOT_LOG";
+        if std::env::var_os("TOWER_TEST_STORAGE_FAILURE_CHILD").is_some() {
+            let directory_failure = TempDir::new().expect("create directory failure fixture");
+            let root = directory_failure.path().join(ROOT_SENTINEL);
+            std::fs::write(&root, b"not a directory").expect("create non-directory root");
+            let error = open_storage(&root).expect_err("directory creation must fail");
+            assert_eq!(error, "workspace storage directory creation failed: io");
+            assert!(!format!("{error:?}").contains(ROOT_SENTINEL));
+
+            let open_failure = TempDir::new().expect("create database failure fixture");
+            let root = open_failure.path().join(ROOT_SENTINEL);
+            std::fs::create_dir(&root).expect("create database workspace root");
+            let (storage, _, _) = open_storage(&root).expect("hold the database lock");
+            let error = open_storage(&root).expect_err("second database owner must fail");
+            assert_eq!(error, "workspace storage open failed: storage");
+            assert!(!format!("{error:?}").contains(ROOT_SENTINEL));
+            drop(storage);
+            return;
+        }
+
+        let workspace = TempDir::new().expect("create workspace");
+        std::fs::write(workspace.path().join("startup.rs"), "startup").unwrap();
+        let opts = event_test_options(&workspace);
+        let config = event_test_config(17);
+        let policy = config
+            .workspace_events
+            .retention_policy()
+            .expect("parse workspace event policy");
+        assert_eq!(policy.retained_events.get(), 17);
+        assert_eq!(policy.subscribers.get(), 7);
+        assert_eq!(policy.inactivity_seconds.get(), 900);
+        let workspace_id = workspace_id_for(workspace.path());
+
+        let engine = build_engine_with_event_clock(
+            &opts,
+            event_test_config(17),
+            Arc::new(FixedWorkspaceEventClock(Timestamp(41))),
+        )
+        .expect("compose engine with injected clock");
+        let from_handle = engine.workspace_event_use_case();
+        let state = engine
+            .state
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let from_state = state
+            .workspace_event_use_case()
+            .expect("engine state exposes workspace event use case");
+        let from_publisher = engine
+            ._workspace_event_publisher
+            .workspace_event_recording()
+            .expect("publisher carries workspace event recording context")
+            .use_case;
+        assert!(Arc::ptr_eq(&from_handle, &from_state));
+        assert!(Arc::ptr_eq(&from_handle, &from_publisher));
+        drop(state);
+        let checkpoint = from_handle
+            .register_subscriber(
+                &workspace_id,
+                SubscriberId::new("clock-first".to_owned()).unwrap(),
+                None,
+            )
+            .expect("register first subscriber");
+        assert_eq!(checkpoint.last_activity, Timestamp(41));
+        drop(from_publisher);
+        drop(from_state);
+        drop(from_handle);
+        drop(engine);
+
+        let (storage, _, _) = SledStorageAdapter::open(&workspace.path().join(".tower/db"))
+            .expect("reopen projection database");
+        let event_store = crate::adapters::workspace_event::SledWorkspaceEventStore::new(
+            storage.shared_database(),
+        )
+        .expect("open workspace event store from shared database");
+        assert_eq!(
+            event_store.head_cursor(&workspace_id).unwrap().unwrap(),
+            crate::domain::EventCursor::new(1).unwrap()
+        );
+        drop(event_store);
+        drop(storage);
+
+        let reopened = build_engine_with_event_clock(
+            &opts,
+            config,
+            Arc::new(FixedWorkspaceEventClock(Timestamp(99))),
+        )
+        .expect("reopen engine with a new injected clock");
+        let checkpoint = reopened
+            .workspace_event_use_case()
+            .register_subscriber(
+                &workspace_id,
+                SubscriberId::new("clock-reopen".to_owned()).unwrap(),
+                None,
+            )
+            .expect("register subscriber after reopen");
+        assert_eq!(checkpoint.last_activity, Timestamp(99));
+        drop(reopened);
+
+        let prepared_workspace = TempDir::new().expect("create prepared workspace");
+        std::fs::write(prepared_workspace.path().join("prepared.rs"), "prepared").unwrap();
+        let prepared_opts = event_test_options(&prepared_workspace);
+        let prepared_config = event_test_config(17);
+        let prepared_publisher = Arc::new(CommittedEventPublisher::new(0));
+        let readiness = ReadinessController::new(1);
+        let cancellation = PreparationCancellation {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let prepared = prepare_workspace_resources(
+            &prepared_opts,
+            &prepared_config,
+            &readiness,
+            &cancellation,
+            &StartupInstrumentation::new(),
+            Arc::clone(&prepared_publisher),
+        )
+        .expect("compose prepared-startup workspace resources");
+        let prepared_from_handle = prepared.handle.workspace_event_use_case();
+        let prepared_state = prepared
+            .handle
+            .state
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let prepared_from_state = prepared_state
+            .workspace_event_use_case()
+            .expect("prepared engine state exposes workspace events");
+        let prepared_from_publisher = prepared_publisher
+            .workspace_event_recording()
+            .expect("prepared publisher carries workspace event context")
+            .use_case;
+        assert!(Arc::ptr_eq(&prepared_from_handle, &prepared_from_state));
+        assert!(Arc::ptr_eq(&prepared_from_handle, &prepared_from_publisher));
+        let prepared_workspace_id = workspace_id_for(prepared_workspace.path());
+        for subscriber in 0..7 {
+            prepared_from_handle
+                .register_subscriber(
+                    &prepared_workspace_id,
+                    SubscriberId::new(format!("prepared-policy-{subscriber}")).unwrap(),
+                    None,
+                )
+                .expect("configured subscriber admission succeeds");
+        }
+        let configured_subscriber = SubscriberId::new("prepared-policy-6".to_owned()).unwrap();
+        assert!(matches!(
+            prepared_from_handle
+                .replay(&prepared_workspace_id, &configured_subscriber, None, 1)
+                .expect("configured subscriber remains available"),
+            ReplayOutcome::Page(_)
+        ));
+        drop(prepared_state);
+        drop(prepared_from_publisher);
+        drop(prepared_from_state);
+        drop(prepared_from_handle);
+        drop(prepared);
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(
+                "adapters::daemon::engine::tests::workspace_event_composition_reuses_database_and_parsed_policy",
+            )
+            .arg("--nocapture")
+            .env("TOWER_TEST_STORAGE_FAILURE_CHILD", "1")
+            .output()
+            .expect("capture storage failure diagnostics");
+        assert!(
+            output.status.success(),
+            "storage failure child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let captured = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!captured.contains(ROOT_SENTINEL));
+    }
 
     fn write_extension_manifest(dir: &Path, name: &str, manifest: &str) {
         let extension_dir = dir.join(name);

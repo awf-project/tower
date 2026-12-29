@@ -171,10 +171,7 @@ mod tests {
                 }
                 other => panic!("{name}: expected ConfigError::Parse, got {other:?}"),
             }
-            assert!(
-                rendered.starts_with(&format!("invalid config {}:", expected_path.display())),
-                "{name}: {rendered}"
-            );
+            assert_eq!(rendered, "invalid configuration", "{name}: {rendered}");
         }
     }
 

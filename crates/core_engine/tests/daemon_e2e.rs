@@ -34,6 +34,11 @@ mod process_binary;
 #[path = "support/reconciliation_process.rs"]
 mod reconciliation_process;
 
+#[test]
+fn sidecar_ownership_remains_observable_after_process_exit() {
+    reconciliation_process::assert_sidecar_ownership_after_process_exit();
+}
+
 fn config_with_idle(secs: u64) -> TowerConfig {
     TowerConfig {
         daemon: DaemonConfig {
@@ -2207,6 +2212,32 @@ fn fresh_init_then_daemon_startup_indexes_every_eligible_fixture_path() {
     assert!(shutdown.status.success());
     let status = daemon.wait().expect("wait for daemon");
     assert!(status.success(), "daemon exited with {status}");
+}
+
+#[test]
+fn workspace_event_parse_errors_keep_source_and_paths_out_of_startup_diagnostics() {
+    const SECRET: &str = "credential_token_workspace_event_sentinel";
+    for body in [
+        format!("[workspace_events]\n{SECRET} = \"private-value\"\n"),
+        format!("[workspace_events]\nmax_retained_events = \"{SECRET}"),
+    ] {
+        let root = tempfile::Builder::new().prefix(SECRET).tempdir().unwrap();
+        fs::create_dir(root.path().join(".tower")).unwrap();
+        fs::write(root.path().join(".tower/config.toml"), body).unwrap();
+        let output = run_production(
+            Path::new(env!("CARGO_BIN_EXE_tower")),
+            root.path(),
+            "daemon",
+        );
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostic.contains("invalid Tower configuration"));
+        assert!(
+            !diagnostic.contains(SECRET)
+                && !diagnostic.contains("private-value")
+                && !diagnostic.contains(".tower/config.toml")
+        );
+    }
 }
 
 #[test]

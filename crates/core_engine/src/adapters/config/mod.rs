@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use crate::adapters::path_identity::lexical_normalize;
 use crate::application::extension_reload::ReloadBounds;
 use crate::domain::search::{DependencyIndexLimits, DependencyRootId};
+use crate::domain::workspace_event::RetentionPolicy;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -383,6 +384,74 @@ pub enum ExtensionWatchConfigurationReason {
     OutOfRange,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceEventsConfigurationReason {
+    Zero,
+    Overflow,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceEventsConfig {
+    #[serde(default = "default_workspace_events_max_retained_events")]
+    pub max_retained_events: u64,
+    #[serde(default = "default_workspace_events_max_subscribers")]
+    pub max_subscribers: u64,
+    #[serde(default = "default_workspace_events_subscriber_inactivity_secs")]
+    pub subscriber_inactivity_secs: u64,
+}
+
+impl WorkspaceEventsConfig {
+    pub fn retention_policy(&self) -> Result<RetentionPolicy, ConfigError> {
+        use crate::domain::{RetentionLimit, WorkspaceEventError};
+
+        RetentionPolicy::new(
+            self.max_retained_events,
+            self.max_subscribers,
+            self.subscriber_inactivity_secs,
+        )
+        .map_err(|error| {
+            let (field, reason) = match error {
+                WorkspaceEventError::RetentionLimitZero { field } => {
+                    (field, WorkspaceEventsConfigurationReason::Zero)
+                }
+                WorkspaceEventError::RetentionLimitOverflow { field } => {
+                    (field, WorkspaceEventsConfigurationReason::Overflow)
+                }
+                _ => unreachable!("retention policy validates only retention limits"),
+            };
+            let field = match field {
+                RetentionLimit::Events => "max_retained_events",
+                RetentionLimit::Subscribers => "max_subscribers",
+                RetentionLimit::InactivitySeconds => "subscriber_inactivity_secs",
+            };
+            ConfigError::InvalidWorkspaceEventsConfiguration { field, reason }
+        })
+    }
+}
+
+impl Default for WorkspaceEventsConfig {
+    fn default() -> Self {
+        Self {
+            max_retained_events: default_workspace_events_max_retained_events(),
+            max_subscribers: default_workspace_events_max_subscribers(),
+            subscriber_inactivity_secs: default_workspace_events_subscriber_inactivity_secs(),
+        }
+    }
+}
+
+const fn default_workspace_events_max_retained_events() -> u64 {
+    10_000
+}
+
+const fn default_workspace_events_max_subscribers() -> u64 {
+    256
+}
+
+const fn default_workspace_events_subscriber_inactivity_secs() -> u64 {
+    2_592_000
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct ProjectId(String);
@@ -601,6 +670,7 @@ pub struct TowerConfig {
     pub projects: ProjectsConfig,
     pub dependencies: DependenciesConfig,
     pub extension_watch: ExtensionWatchConfig,
+    pub workspace_events: WorkspaceEventsConfig,
 }
 
 #[derive(Deserialize)]
@@ -630,6 +700,8 @@ struct RawTowerConfig {
     dependencies: RawDependenciesConfig,
     #[serde(default)]
     extension_watch: RawExtensionWatchConfig,
+    #[serde(default)]
+    workspace_events: WorkspaceEventsConfig,
 }
 
 impl<'de> Deserialize<'de> for TowerConfig {
@@ -660,6 +732,7 @@ impl<'de> Deserialize<'de> for TowerConfig {
             projects: ProjectsConfig::default(),
             dependencies: DependenciesConfig::default(),
             extension_watch,
+            workspace_events: raw.workspace_events,
         })
     }
 }
@@ -1128,6 +1201,10 @@ pub enum ConfigError {
         field: &'static str,
         reason: ExtensionWatchConfigurationReason,
     },
+    InvalidWorkspaceEventsConfiguration {
+        field: &'static str,
+        reason: WorkspaceEventsConfigurationReason,
+    },
     InvalidShellConfiguration {
         field: &'static str,
         reason: ShellConfigurationReason,
@@ -1188,9 +1265,7 @@ impl std::fmt::Display for ConfigError {
             ConfigError::Io { path, source } => {
                 write!(f, "cannot read config {}: {source}", path.display())
             }
-            ConfigError::Parse { path, source } => {
-                write!(f, "invalid config {}: {source}", path.display())
-            }
+            ConfigError::Parse { .. } => f.write_str("invalid configuration"),
             ConfigError::Merge { path, source } => {
                 write!(f, "cannot merge config into {}: {source}", path.display())
             }
@@ -1218,6 +1293,12 @@ impl std::fmt::Display for ConfigError {
                 write!(
                     f,
                     "invalid extension watch configuration {field}: {reason:?}"
+                )
+            }
+            ConfigError::InvalidWorkspaceEventsConfiguration { field, reason } => {
+                write!(
+                    f,
+                    "invalid workspace events configuration {field}: {reason:?}"
                 )
             }
             ConfigError::InvalidShellConfiguration { field, reason } => {
@@ -2777,6 +2858,11 @@ pub const DEFAULT_CONFIG: &str = "\
 # Add names to `disabled` to prevent those sidecars from being spawned.
 [extensions]
 disabled = []
+
+[workspace_events]
+max_retained_events = 10000
+max_subscribers = 256
+subscriber_inactivity_secs = 2592000
 #
 # [formatter.tools.<id>] entries are commands run by the host format queue when
 # a file changes. mode = \"filter\" (default, stdin->stdout) or \"inplace\".
@@ -2832,6 +2918,133 @@ mod tests {
         let dir = root.join(".tower");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("config.toml"), body).unwrap();
+    }
+
+    #[test]
+    fn workspace_event_retention_config_uses_documented_defaults() {
+        let fixture = tempdir().unwrap();
+        let config = load(fixture.path()).expect("absent workspace event config uses defaults");
+
+        assert_eq!(config.workspace_events.max_retained_events, 10_000);
+        assert_eq!(config.workspace_events.max_subscribers, 256);
+        assert_eq!(
+            config.workspace_events.subscriber_inactivity_secs,
+            2_592_000
+        );
+
+        let policy = config
+            .workspace_events
+            .retention_policy()
+            .expect("documented defaults form a valid retention policy");
+        assert_eq!(policy.retained_events.get(), 10_000);
+        assert_eq!(policy.subscribers.get(), 256);
+        assert_eq!(policy.inactivity_seconds.get(), 2_592_000);
+    }
+
+    #[test]
+    fn workspace_event_retention_config_accepts_positive_overrides() {
+        for (retained_events, subscribers, inactivity_seconds) in [
+            (17_u64, 3_u64, 60_u64),
+            (u32::MAX.into(), 1, u32::MAX.into()),
+        ] {
+            let fixture = tempdir().unwrap();
+            write_config(
+                fixture.path(),
+                &format!(
+                    "[workspace_events]\nmax_retained_events = {retained_events}\nmax_subscribers = {subscribers}\nsubscriber_inactivity_secs = {inactivity_seconds}\n"
+                ),
+            );
+
+            let config = load(fixture.path()).expect("positive overrides must parse");
+            let policy = config
+                .workspace_events
+                .retention_policy()
+                .expect("positive overrides must convert");
+            assert_eq!(u64::from(policy.retained_events.get()), retained_events);
+            assert_eq!(u64::from(policy.subscribers.get()), subscribers);
+            assert_eq!(
+                u64::from(policy.inactivity_seconds.get()),
+                inactivity_seconds
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_event_retention_config_rejects_zero_or_overflow_values() {
+        for (field, value, reason) in [
+            (
+                "max_retained_events",
+                0,
+                WorkspaceEventsConfigurationReason::Zero,
+            ),
+            (
+                "max_retained_events",
+                u64::from(u32::MAX) + 1,
+                WorkspaceEventsConfigurationReason::Overflow,
+            ),
+            (
+                "max_subscribers",
+                0,
+                WorkspaceEventsConfigurationReason::Zero,
+            ),
+            (
+                "max_subscribers",
+                u64::from(u32::MAX) + 1,
+                WorkspaceEventsConfigurationReason::Overflow,
+            ),
+            (
+                "subscriber_inactivity_secs",
+                0,
+                WorkspaceEventsConfigurationReason::Zero,
+            ),
+            (
+                "subscriber_inactivity_secs",
+                u64::from(u32::MAX) + 1,
+                WorkspaceEventsConfigurationReason::Overflow,
+            ),
+        ] {
+            let fixture = tempdir().unwrap();
+            write_config(
+                fixture.path(),
+                &format!("[workspace_events]\n{field} = {value}\n"),
+            );
+
+            let config = load(fixture.path()).expect("u64 retention values must parse");
+            assert!(matches!(
+                config.workspace_events.retention_policy(),
+                Err(ConfigError::InvalidWorkspaceEventsConfiguration {
+                    field: actual_field,
+                    reason: actual_reason,
+                }) if actual_field == field && actual_reason == reason
+            ));
+        }
+    }
+
+    #[test]
+    fn workspace_event_retention_config_rejects_unknown_keys() {
+        const SENTINEL: &str = "credential_token_workspace_event_sentinel";
+
+        for body in [
+            format!("[workspace_events]\n{SENTINEL} = \"private-value\"\n"),
+            format!("[workspace_events]\nmax_retained_events = \"{SENTINEL}"),
+        ] {
+            let fixture = tempfile::Builder::new().prefix(SENTINEL).tempdir().unwrap();
+            write_config(fixture.path(), &body);
+
+            match load(fixture.path()).expect_err("invalid workspace event TOML must be rejected") {
+                ConfigError::Parse { path, source } => {
+                    assert_eq!(path, fixture.path().join(".tower/config.toml"));
+                    assert!(source.to_string().contains(SENTINEL));
+                    let rendered = ConfigError::Parse { path, source }.to_string();
+                    assert!(!rendered.contains(SENTINEL), "{rendered}");
+                    assert!(
+                        !rendered.contains(fixture.path().to_str().unwrap()),
+                        "{rendered}"
+                    );
+                }
+                other => panic!("expected ConfigError::Parse, got {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -3832,9 +4045,13 @@ mod tests {
         ] {
             let workspace = tempdir().unwrap();
             write_config(workspace.path(), &body);
-            let alone = load_with_user(workspace.path(), None)
-                .expect_err("an invalid timeout must fail the load")
-                .to_string();
+            let alone_error = load_with_user(workspace.path(), None)
+                .expect_err("an invalid timeout must fail the load");
+            if let ConfigError::Parse { path, source } = &alone_error {
+                assert_eq!(path, &workspace.path().join(".tower/config.toml"));
+                assert!(source.to_string().contains(field), "{field}: {source}");
+            }
+            let alone = alone_error.to_string();
 
             let user = workspace.path().join("user.toml");
             fs::write(&user, "").unwrap();
@@ -3843,7 +4060,11 @@ mod tests {
                 .to_string();
 
             assert_eq!(alone, merged, "{field}: {alone}");
-            assert!(alone.contains(field), "{field}: {alone}");
+            if matches!(alone_error, ConfigError::Parse { .. }) {
+                assert_eq!(alone, "invalid configuration", "{field}: {alone}");
+            } else {
+                assert!(alone.contains(field), "{field}: {alone}");
+            }
         }
     }
 
@@ -4554,6 +4775,43 @@ path = "../library-src"
         let config = load(tmp.path()).expect("generated config must parse");
 
         assert!(generated.contains("[extensions]"));
+        let generated_lines: Vec<_> = generated.lines().collect();
+        let workspace_events_sections: Vec<_> = generated_lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| (line.trim() == "[workspace_events]").then_some(index))
+            .collect();
+        assert_eq!(
+            workspace_events_sections.len(),
+            1,
+            "generated config must contain exactly one [workspace_events] example"
+        );
+        let workspace_events_start = workspace_events_sections[0] + 1;
+        let workspace_events_end = generated_lines[workspace_events_start..]
+            .iter()
+            .position(|line| {
+                let line = line.trim();
+                line.starts_with('[') && line.ends_with(']')
+            })
+            .map_or(generated_lines.len(), |offset| {
+                workspace_events_start + offset
+            });
+        let workspace_events_example =
+            &generated_lines[workspace_events_start..workspace_events_end];
+        for assignment in [
+            "max_retained_events = 10000",
+            "max_subscribers = 256",
+            "subscriber_inactivity_secs = 2592000",
+        ] {
+            assert_eq!(
+                workspace_events_example
+                    .iter()
+                    .filter(|line| line.trim() == assignment)
+                    .count(),
+                1,
+                "generated [workspace_events] example must contain {assignment} exactly once"
+            );
+        }
         assert!(generated.contains("[formatter.tools.rustfmt]"));
         assert!(generated.contains("native out-of-process sidecar"));
         assert!(generated.contains("host format queue"));
@@ -4602,6 +4860,12 @@ path = "../library-src"
             assert_eq!(tool.argv, argv, "command and argv for {name}");
             assert_eq!(tool.extensions, extensions, "extensions for {name}");
         }
+        assert_eq!(config.workspace_events.max_retained_events, 10_000);
+        assert_eq!(config.workspace_events.max_subscribers, 256);
+        assert_eq!(
+            config.workspace_events.subscriber_inactivity_secs,
+            2_592_000
+        );
     }
 
     #[test]
